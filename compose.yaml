@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: cdms-postgres
+
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+
+      INVENTORY_DB: ${INVENTORY_DB}
+      INVENTORY_DB_USER: ${INVENTORY_DB_USER}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD}
+
+      CDMS_DB: ${CDMS_DB}
+      CDMS_DB_USER: ${CDMS_DB_USER}
+      CDMS_DB_PASSWORD: ${CDMS_DB_PASSWORD}
+
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT}:5432"
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/postgres/init:/docker-entrypoint-initdb.d:ro
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d postgres
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+    networks:
+      - cdms-network
+
+volumes:
+  postgres_data:
+
+networks:
+  cdms-network:
+    driver: bridge

@@ -2,6 +2,28 @@ spring:
   application:
     name: cdms-service
 
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${CDMS_DB:cdms_db}
+    username: ${CDMS_DB_USER}
+    password: ${CDMS_DB_PASSWORD}
+
+    hikari:
+      pool-name: cdms-connection-pool
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 3000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    validate-on-migrate: true
+
+  sql:
+    init:
+      mode: never
+
 server:
   port: 8080
 
@@ -10,3 +32,7 @@ management:
     web:
       exposure:
         include: health,info
+
+  endpoint:
+    health:
+      show-details: always
