@@ -1,0 +1,25 @@
+# Maven build outputs
+target/
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# macOS
+.DS_Store
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/
+
+# Local API reference
+docs/references/vietful-swagger.json
+
+# Performance test results
+load-tests/results/
