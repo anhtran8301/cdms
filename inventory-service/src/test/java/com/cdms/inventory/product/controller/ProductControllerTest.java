@@ -14,12 +14,13 @@ import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.request
-        .MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request
         .MockMvcRequestBuilders.put;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result
+        .MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 import com.cdms.contract.product.ProductDto;
 import com.cdms.inventory.product.exception.ProductNotFoundException;
@@ -232,4 +233,23 @@ class ProductControllerTest {
                 List.of()
         );
     }
+
+    @Test
+        void shouldReturn503WhenDatabaseIsUnavailable()
+                throws Exception {
+
+        when(service.searchProducts(any(ProductQuery.class)))
+                .thenThrow(
+                        new CannotCreateTransactionException(
+                                "Database connection unavailable"
+                        )
+                );
+
+        mockMvc.perform(get(BASE_URL))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.status").value(503))
+                .andExpect(jsonPath("$.detail").value(
+                        "Database temporarily unavailable"
+                ));
+        }
 }

@@ -321,4 +321,37 @@ class JdbcProductRepositoryTest {
                 result.getFirst().details().sku()
         );
         }
+
+        @Test
+        void shouldCombineMultipleFiltersUsingAnd() {
+
+        repository.insert(
+                createDetails("PHONE001", "Black"), NOW
+        );
+
+        repository.insert(
+                createDetails("PHONE002", "White"), NOW
+        );
+
+        repository.insert(
+                createDetails("LAPTOP001", "Black"), NOW
+        );
+
+        var result = repository.search(
+                new ProductQuery(
+                        "phone",
+                        List.of("PARTNER-PHONE002"),
+                        List.of("PHONE001", "PHONE002"),
+                        0,
+                        10
+                )
+        );
+
+        assertEquals(1, result.size());
+
+        assertEquals(
+                "PHONE002",
+                result.getFirst().details().sku()
+        );
+        }
 }
