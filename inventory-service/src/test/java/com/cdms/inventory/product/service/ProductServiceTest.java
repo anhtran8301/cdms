@@ -240,4 +240,82 @@ class ProductServiceTest {
                 List.of()
         );
     }
+
+    @Test
+void shouldMutateProductColor() {
+
+    Product current = createProduct();
+
+    when(repository.findByIdForUpdate(1001))
+            .thenReturn(Optional.of(current));
+
+    when(repository.update(any(Product.class)))
+            .thenAnswer(invocation ->
+                    invocation.getArgument(0));
+
+    var result = service.mutateProduct(
+            1001,
+            "Red",
+            null,
+            null
+    );
+
+    assertEquals(2L, result.sourceVersion());
+    assertEquals("Red", result.product().color());
+    assertEquals("iPhone 15", result.product().productName());
+    assertTrue(result.product().isActive());
+
+    verify(repository).update(any(Product.class));
+}
+
+@Test
+void shouldNotIncreaseVersionForIdenticalMutation() {
+
+    Product current = createProduct();
+
+    when(repository.findByIdForUpdate(1001))
+            .thenReturn(Optional.of(current));
+
+    var result = service.mutateProduct(
+            1001,
+            "Black",
+            null,
+            null
+    );
+
+    assertEquals(1L, result.sourceVersion());
+
+    verify(repository, never())
+            .update(any(Product.class));
+}
+
+@Test
+void shouldIncreaseVersionWhenProductReverts() {
+
+    Product original = createProduct();
+
+    Product changed = original.update(
+            original.details().withChanges(
+                    "White", null, null
+            ),
+            NOW
+    );
+
+    when(repository.findByIdForUpdate(1001))
+            .thenReturn(Optional.of(changed));
+
+    when(repository.update(any(Product.class)))
+            .thenAnswer(invocation ->
+                    invocation.getArgument(0));
+
+    var result = service.mutateProduct(
+            1001,
+            "Black",
+            null,
+            null
+    );
+
+    assertEquals(3L, result.sourceVersion());
+    assertEquals("Black", result.product().color());
+}
 }

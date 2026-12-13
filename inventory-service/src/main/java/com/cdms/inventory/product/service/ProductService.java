@@ -163,6 +163,20 @@ public class ProductService {
     }
 
     @Transactional(readOnly = true)
+        public VersionedProductDto getVersionedProduct(
+                int productId
+        ) {
+
+        return repository.findById(productId)
+                .map(mapper::toVersionedDto)
+                .orElseThrow(
+                        () -> new ProductNotFoundException(
+                                productId
+                        )
+                );
+        }
+
+    @Transactional(readOnly = true)
     public long countProducts() {
         return repository.count();
     }
@@ -214,4 +228,34 @@ public class ProductService {
                 .map(mapper::toDto)
                 .toList();
         }
+
+        @Transactional
+        public VersionedProductDto mutateProduct(
+                int productId,
+                String color,
+                String productName,
+                Boolean isActive
+        ) {
+
+        Product current = findAndLock(productId);
+
+        ProductDetails newDetails =
+                current.details().withChanges(
+                        color,
+                        productName,
+                        isActive
+                );
+
+        Product updated = current.update(
+                newDetails,
+                Instant.now(clock)
+        );
+
+        Product saved = persistIfChanged(
+                current,
+                updated
+        );
+
+        return mapper.toVersionedDto(saved);
+}
 }

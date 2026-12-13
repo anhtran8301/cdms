@@ -1,9 +1,9 @@
 package com.cdms.inventory.product.domain;
 
-import com.cdms.contract.product.ProductCategoryDto;
-
 import java.util.List;
 import java.util.Objects;
+
+import com.cdms.contract.product.ProductCategoryDto;
 
 public record ProductDetails(
 
@@ -52,4 +52,38 @@ public record ProductDetails(
                 categories
         );
     }
+
+    public ProductDetails withChanges(
+        String newColor,
+        String newProductName,
+        Boolean newActive
+        ) {
+
+        return new ProductDetails(
+                sku,
+                partnerSKU,
+
+                newProductName == null
+                        ? productName
+                        : newProductName,
+
+                assetType,
+                hasSerial,
+                hasExpiration,
+
+                newColor == null
+                        ? color
+                        : newColor,
+
+                size,
+                description,
+
+                newActive == null
+                        ? isActive
+                        : newActive,
+
+                units,
+                categories
+        );
+        }
 }
