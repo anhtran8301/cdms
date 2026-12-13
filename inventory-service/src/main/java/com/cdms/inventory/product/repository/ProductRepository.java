@@ -6,6 +6,7 @@ import java.util.Optional;
 
 import com.cdms.inventory.product.domain.Product;
 import com.cdms.inventory.product.domain.ProductDetails;
+import com.cdms.inventory.product.query.ProductQuery;
 
 public interface ProductRepository {
 
@@ -28,4 +29,6 @@ public interface ProductRepository {
     Product update(Product product);
 
     long count();
+
+    List<Product> search(ProductQuery query);
 }

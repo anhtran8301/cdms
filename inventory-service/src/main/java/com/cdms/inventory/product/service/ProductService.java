@@ -15,6 +15,7 @@ import com.cdms.inventory.product.dto.CreateProductRequest;
 import com.cdms.inventory.product.dto.UpdateProductRequest;
 import com.cdms.inventory.product.exception.ProductNotFoundException;
 import com.cdms.inventory.product.mapper.ProductMapper;
+import com.cdms.inventory.product.query.ProductQuery;
 import com.cdms.inventory.product.repository.ProductRepository;
 
 @Service
@@ -202,4 +203,15 @@ public class ProductService {
             );
         }
     }
+
+    @Transactional(readOnly = true)
+        public List<ProductDto> searchProducts(
+                ProductQuery query
+        ) {
+
+        return repository.search(query)
+                .stream()
+                .map(mapper::toDto)
+                .toList();
+        }
 }

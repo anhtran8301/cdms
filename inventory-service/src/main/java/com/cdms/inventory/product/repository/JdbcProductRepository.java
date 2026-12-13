@@ -2,7 +2,9 @@ package com.cdms.inventory.product.repository;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -10,6 +12,7 @@ import org.springframework.stereotype.Repository;
 
 import com.cdms.inventory.product.domain.Product;
 import com.cdms.inventory.product.domain.ProductDetails;
+import com.cdms.inventory.product.query.ProductQuery;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -214,4 +217,69 @@ public class JdbcProductRepository
             );
         }
     }
+
+@Override
+        public List<Product> search(ProductQuery query) {
+
+        StringBuilder sql = new StringBuilder("""
+                SELECT *
+                FROM products
+                WHERE 1 = 1
+                """);
+
+        Map<String, Object> params = new HashMap<>();
+
+        if (query.keyword() != null
+                && !query.keyword().isBlank()) {
+
+                sql.append("""
+                        AND (
+                        sku ILIKE :keyword
+                        OR partner_sku ILIKE :keyword
+                        OR payload ->> 'productName'
+                                ILIKE :keyword
+                        )
+                        """);
+
+                params.put(
+                        "keyword",
+                        "%" + query.keyword() + "%"
+                );
+        }
+
+        if (!query.skus().isEmpty()) {
+
+                sql.append("""
+                        AND sku IN (:skus)
+                        """);
+
+                params.put("skus", query.skus());
+        }
+
+        if (!query.partnerSkus().isEmpty()) {
+
+                sql.append("""
+                        AND partner_sku IN (:partnerSkus)
+                        """);
+
+                params.put(
+                        "partnerSkus",
+                        query.partnerSkus()
+                );
+        }
+
+        sql.append("""
+                ORDER BY product_id
+                LIMIT :pageSize
+                OFFSET :offset
+                """);
+
+        params.put("pageSize", query.pageSize());
+        params.put("offset", query.offset());
+
+        return jdbcClient.sql(sql.toString())
+                .params(params)
+                .query(rowMapper)
+                .list();
+        }
 }

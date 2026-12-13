@@ -18,6 +18,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.cdms.inventory.product.domain.Product;
 import com.cdms.inventory.product.domain.ProductDetails;
+import com.cdms.inventory.product.query.ProductQuery;
 
 @Testcontainers
 @SpringBootTest
@@ -203,4 +204,121 @@ class JdbcProductRepositoryTest {
                 List.of()
         );
     }
+
+    @Test
+        void shouldFilterProductsBySku() {
+
+        repository.insert(
+                createDetails("PHONE001", "Black"), NOW
+        );
+
+        repository.insert(
+                createDetails("PHONE002", "White"), NOW
+        );
+
+        var result = repository.search(
+                new ProductQuery(
+                        null,
+                        List.of(),
+                        List.of("PHONE002"),
+                        0,
+                        10
+                )
+        );
+
+        assertEquals(1, result.size());
+        assertEquals(
+                "PHONE002",
+                result.getFirst().details().sku()
+        );
+        }
+
+        @Test
+        void shouldFilterProductsByPartnerSku() {
+
+        repository.insert(
+                createDetails("PHONE001", "Black"), NOW
+        );
+
+        repository.insert(
+                createDetails("PHONE002", "White"), NOW
+        );
+
+        var result = repository.search(
+                new ProductQuery(
+                        null,
+                        List.of("PARTNER-PHONE001"),
+                        List.of(),
+                        0,
+                        10
+                )
+        );
+
+        assertEquals(1, result.size());
+
+        assertEquals(
+                "PARTNER-PHONE001",
+                result.getFirst().details().partnerSKU()
+        );
+        }
+
+        @Test
+        void shouldFilterKeywordIgnoringCase() {
+
+        repository.insert(
+                createDetails("PHONE001", "Black"), NOW
+        );
+
+        repository.insert(
+                createDetails("LAPTOP001", "White"), NOW
+        );
+
+        var result = repository.search(
+                new ProductQuery(
+                        "phone",
+                        List.of(),
+                        List.of(),
+                        0,
+                        10
+                )
+        );
+
+        assertEquals(1, result.size());
+        assertEquals(
+                "PHONE001",
+                result.getFirst().details().sku()
+        );
+        }
+
+        @Test
+        void shouldApplyPaginationAfterFiltering() {
+
+        repository.insert(
+                createDetails("LAPTOP001", "Black"), NOW
+        );
+
+        repository.insert(
+                createDetails("PHONE001", "Black"), NOW
+        );
+
+        repository.insert(
+                createDetails("PHONE002", "White"), NOW
+        );
+
+        var result = repository.search(
+                new ProductQuery(
+                        "phone",
+                        List.of(),
+                        List.of(),
+                        1,
+                        1
+                )
+        );
+
+        assertEquals(1, result.size());
+        assertEquals(
+                "PHONE002",
+                result.getFirst().details().sku()
+        );
+        }
 }
