@@ -36,3 +36,10 @@ management:
   endpoint:
     health:
       show-details: always
+
+cdms:
+  inventory:
+    base-url: ${INVENTORY_BASE_URL:http://localhost:8081}
+    connect-timeout: ${INVENTORY_CONNECT_TIMEOUT:2s}
+    read-timeout: ${INVENTORY_READ_TIMEOUT:5s}
+    page-size: ${INVENTORY_PAGE_SIZE:100}
