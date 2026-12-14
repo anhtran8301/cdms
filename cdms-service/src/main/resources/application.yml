@@ -43,3 +43,9 @@ cdms:
     connect-timeout: ${INVENTORY_CONNECT_TIMEOUT:2s}
     read-timeout: ${INVENTORY_READ_TIMEOUT:5s}
     page-size: ${INVENTORY_PAGE_SIZE:100}
+
+  polling:
+    enabled: ${CDMS_POLLING_ENABLED:false}
+    fixed-delay: ${CDMS_POLLING_FIXED_DELAY:30s}
+    initial-delay: ${CDMS_POLLING_INITIAL_DELAY:5s}
+    max-pages: ${CDMS_POLLING_MAX_PAGES:1000}
