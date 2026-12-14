@@ -24,6 +24,12 @@ spring:
     init:
       mode: never
 
+  servlet:
+    multipart:
+      enabled: true
+      max-file-size: ${CDMS_EXCEL_MAX_FILE_SIZE:10MB}
+      max-request-size: ${CDMS_EXCEL_MAX_REQUEST_SIZE:11MB}
+
 server:
   port: 8080
 
@@ -49,3 +55,8 @@ cdms:
     fixed-delay: ${CDMS_POLLING_FIXED_DELAY:30s}
     initial-delay: ${CDMS_POLLING_INITIAL_DELAY:5s}
     max-pages: ${CDMS_POLLING_MAX_PAGES:1000}
+
+  excel:
+    max-file-size: ${CDMS_EXCEL_MAX_FILE_SIZE:10MB}
+    max-rows: ${CDMS_EXCEL_MAX_ROWS:10000}
+    sheet-name: Products
