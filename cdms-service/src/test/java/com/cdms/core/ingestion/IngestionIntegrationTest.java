@@ -1,0 +1,978 @@
+
+package com.cdms.core.ingestion;
+
+import java.io.ByteArrayOutputStream;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import org.apache.poi.ss.usermodel.Row;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.reset;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+import com.cdms.contract.product.ProductDto;
+import com.cdms.contract.product.VersionedProductDto;
+import com.cdms.core.change.domain.IngestionSource;
+import com.cdms.core.change.domain.ProcessingResult;
+import com.cdms.core.change.hashing.ProductContentHasher;
+import com.cdms.core.change.persistence.ProductChangeRepository;
+import com.cdms.core.change.persistence.ProductSnapshotRepository;
+import com.cdms.core.ingestion.inventory.InventoryClient;
+import com.cdms.core.ingestion.scheduler.InventoryPollingService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+@SpringBootTest(properties = {
+        "cdms.polling.enabled=false",
+        "cdms.inventory.page-size=100"
+})
+@AutoConfigureMockMvc
+@Testcontainers
+class IngestionIntegrationTest {
+
+    private static final String WEBHOOK_URL =
+            "/api/v1/ingestion/webhook/products";
+
+    private static final String EXCEL_URL =
+            "/api/v1/ingestion/excel/products";
+
+    private static final Instant NOW =
+            Instant.parse("2026-12-14T05:00:00Z");
+
+    private static final String[] HEADERS = {
+            "productId",
+            "sourceVersion",
+            "sourceUpdatedAt",
+            "sku",
+            "partnerSKU",
+            "productName",
+            "assetType",
+            "hasSerial",
+            "hasExpiration",
+            "color",
+            "size",
+            "description",
+            "isActive",
+            "units",
+            "categories"
+    };
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer<?> postgres =
+            new PostgreSQLContainer<>("postgres:17");
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
+    @Autowired
+    private JdbcClient jdbcClient;
+
+    @Autowired
+    private InventoryPollingService pollingService;
+
+    @Autowired
+    private ProductSnapshotRepository snapshotRepository;
+
+    @Autowired
+    private ProductChangeRepository changeRepository;
+
+    @Autowired
+    private ProductContentHasher contentHasher;
+
+    @MockitoBean
+    private InventoryClient inventoryClient;
+
+    @BeforeEach
+    void setUp() {
+
+        // Safety guard:
+        // Never truncate the local development database.
+        assertTrue(postgres.isRunning());
+
+        String databaseName = jdbcClient
+                .sql("SELECT current_database()")
+                .query(String.class)
+                .single();
+
+        assertEquals(
+                postgres.getDatabaseName(),
+                databaseName
+        );
+
+        jdbcClient.sql("""
+                TRUNCATE TABLE
+                    product_changes,
+                    product_snapshots
+                RESTART IDENTITY
+                """).update();
+
+        reset(inventoryClient);
+    }
+
+    // IT01
+    @Test
+    void shouldIngestNewProductFromScheduler() {
+
+        var event = product(1, 1, "White");
+
+        mockInventory(List.of(event));
+
+        var summary = pollingService.poll();
+
+        assertEquals(1L, summary.productsProcessed());
+
+        assertEquals(
+                1L,
+                summary.count(ProcessingResult.NEW)
+        );
+
+        assertDatabaseCounts(1, 1);
+
+        assertEquals(
+                IngestionSource.SCHEDULER,
+                changeRepository.findByProductId(1)
+                        .getFirst()
+                        .ingestionSource()
+        );
+
+        assertSnapshot(1, 1, "White");
+    }
+
+    // IT02
+    @Test
+    void shouldIngestNewProductFromWebhook()
+            throws Exception {
+
+        var event = product(1, 1, "White");
+
+        sendWebhook(event, "NEW");
+
+        assertDatabaseCounts(1, 1);
+
+        assertSnapshot(1, 1, "White");
+
+        assertEquals(
+                IngestionSource.WEBHOOK,
+                changeRepository.findByProductId(1)
+                        .getFirst()
+                        .ingestionSource()
+        );
+    }
+
+    // IT03
+    @Test
+    void shouldIngestNewProductFromExcel()
+            throws Exception {
+
+        var file = workbook(
+                product(1, 1, "White")
+        );
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL).file(file)
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalRows").value(1))
+                .andExpect(jsonPath("$.processedRows").value(1))
+                .andExpect(jsonPath("$.failedRows").value(0))
+                .andExpect(jsonPath("$.results.NEW").value(1));
+
+        assertDatabaseCounts(1, 1);
+
+        assertSnapshot(1, 1, "White");
+
+        assertEquals(
+                IngestionSource.EXCEL,
+                changeRepository.findByProductId(1)
+                        .getFirst()
+                        .ingestionSource()
+        );
+    }
+
+    // IT04
+    @Test
+    void shouldDeduplicateAcrossAllIngestionSources()
+            throws Exception {
+
+        var event = product(1, 1, "White");
+
+        mockInventory(List.of(event));
+
+        var summary = pollingService.poll();
+
+        assertEquals(
+                1L,
+                summary.count(ProcessingResult.NEW)
+        );
+
+        sendWebhook(event, "DUPLICATE");
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL)
+                                .file(workbook(event))
+                )
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$.results.DUPLICATE")
+                                .value(1)
+                );
+
+        assertDatabaseCounts(1, 1);
+
+        assertEquals(
+                IngestionSource.SCHEDULER,
+                changeRepository.findByProductId(1)
+                        .getFirst()
+                        .ingestionSource()
+        );
+    }
+
+    // IT05
+    @Test
+    void shouldHandleConcurrentIngestionFromThreeSources()
+            throws Exception {
+
+        var event = product(1, 1, "White");
+
+        var excelFile = workbook(event);
+
+        mockInventory(List.of(event));
+
+        var start = new CountDownLatch(1);
+
+        var executor =
+                Executors.newFixedThreadPool(3);
+
+        try {
+
+            Callable<String> schedulerTask = () -> {
+
+                start.await();
+
+                var summary = pollingService.poll();
+
+                return summary.count(
+                        ProcessingResult.NEW
+                ) == 1
+                        ? "NEW"
+                        : "DUPLICATE";
+            };
+
+            Callable<String> webhookTask = () -> {
+
+                start.await();
+
+                var response = mockMvc.perform(
+                                post(WEBHOOK_URL)
+                                        .contentType(
+                                                MediaType.APPLICATION_JSON
+                                        )
+                                        .content(
+                                                objectMapper
+                                                        .writeValueAsBytes(event)
+                                        )
+                        )
+                        .andExpect(status().isOk())
+                        .andReturn()
+                        .getResponse()
+                        .getContentAsString();
+
+                return objectMapper.readTree(response)
+                        .get("result")
+                        .asText();
+            };
+
+            Callable<String> excelTask = () -> {
+
+                start.await();
+
+                var response = mockMvc.perform(
+                                multipart(EXCEL_URL)
+                                        .file(excelFile)
+                        )
+                        .andExpect(status().isOk())
+                        .andExpect(
+                                jsonPath("$.processedRows")
+                                        .value(1)
+                        )
+                        .andExpect(
+                                jsonPath("$.failedRows")
+                                        .value(0)
+                        )
+                        .andReturn()
+                        .getResponse()
+                        .getContentAsString();
+
+                var results = objectMapper
+                        .readTree(response)
+                        .get("results");
+
+                if (results.has("NEW")) {
+                    return "NEW";
+                }
+
+                if (results.has("DUPLICATE")) {
+                    return "DUPLICATE";
+                }
+
+                throw new AssertionError(
+                        "Unexpected Excel outcome: " + results
+                );
+            };
+
+            var schedulerFuture =
+                    executor.submit(schedulerTask);
+
+            var webhookFuture =
+                    executor.submit(webhookTask);
+
+            var excelFuture =
+                    executor.submit(excelTask);
+
+            start.countDown();
+
+            List<String> outcomes = List.of(
+                    schedulerFuture.get(
+                            30, TimeUnit.SECONDS
+                    ),
+                    webhookFuture.get(
+                            30, TimeUnit.SECONDS
+                    ),
+                    excelFuture.get(
+                            30, TimeUnit.SECONDS
+                    )
+            );
+
+            assertEquals(
+                    1L,
+                    outcomes.stream()
+                            .filter("NEW"::equals)
+                            .count()
+            );
+
+            assertEquals(
+                    2L,
+                    outcomes.stream()
+                            .filter("DUPLICATE"::equals)
+                            .count()
+            );
+
+            assertDatabaseCounts(1, 1);
+
+            assertSnapshot(1, 1, "White");
+
+        } finally {
+
+            executor.shutdownNow();
+
+            assertTrue(
+                    executor.awaitTermination(
+                            10, TimeUnit.SECONDS
+                    )
+            );
+        }
+    }
+
+    // IT06
+    @Test
+    void shouldPreventStaleEventFromOverwritingSnapshot()
+            throws Exception {
+
+        sendWebhook(
+                product(1, 3, "Blue"),
+                "NEW"
+        );
+
+        mockInventory(List.of(
+                product(1, 2, "Red")
+        ));
+
+        var summary = pollingService.poll();
+
+        assertEquals(
+                1L,
+                summary.count(ProcessingResult.STALE)
+        );
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL)
+                                .file(workbook(
+                                        product(1, 1, "White")
+                                ))
+                )
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$.results.STALE")
+                                .value(1)
+                );
+
+        assertSnapshot(1, 3, "Blue");
+
+        assertDatabaseCounts(1, 1);
+    }
+
+    // IT07
+    @Test
+    void shouldSupportPartialExcelFailureAndReupload()
+            throws Exception {
+
+        var file = workbook(
+                product(1, 1, "White"),
+                product(-1, 1, "Red"),
+                product(2, 1, "Blue")
+        );
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL).file(file)
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalRows").value(3))
+                .andExpect(jsonPath("$.processedRows").value(2))
+                .andExpect(jsonPath("$.failedRows").value(1))
+                .andExpect(jsonPath("$.results.NEW").value(2))
+                .andExpect(
+                        jsonPath("$.errors[0].rowNumber")
+                                .value(3)
+                );
+
+        assertDatabaseCounts(2, 2);
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL).file(file)
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.processedRows").value(2))
+                .andExpect(jsonPath("$.failedRows").value(1))
+                .andExpect(
+                        jsonPath("$.results.DUPLICATE")
+                                .value(2)
+                );
+
+        assertDatabaseCounts(2, 2);
+
+        assertSnapshot(1, 1, "White");
+        assertSnapshot(2, 1, "Blue");
+    }
+
+    // IT08
+    @Test
+    void shouldRejectInvalidWorkbookWithoutDatabaseWrites()
+            throws Exception {
+
+        var file = new MockMultipartFile(
+                "file",
+                "corrupted.xlsx",
+                "application/octet-stream",
+                new byte[]{1, 2, 3, 4}
+        );
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL).file(file)
+                )
+                .andExpect(status().isBadRequest());
+
+        assertDatabaseCounts(0, 0);
+    }
+
+    // IT09
+    @Test
+    void shouldPreserveCanonicalHashAcrossSources()
+            throws Exception {
+
+        var event = product(1, 1, "White");
+
+        String expectedHash =
+                contentHasher.hash(event.product());
+
+        mockInventory(List.of(event));
+
+        pollingService.poll();
+
+        assertEquals(
+                expectedHash,
+                snapshotRepository.findById(1)
+                        .orElseThrow()
+                        .contentHash()
+        );
+
+        sendWebhook(event, "DUPLICATE");
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL)
+                                .file(workbook(event))
+                )
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$.results.DUPLICATE")
+                                .value(1)
+                );
+
+        assertEquals(
+                expectedHash,
+                snapshotRepository.findById(1)
+                        .orElseThrow()
+                        .contentHash()
+        );
+
+        assertEquals(
+                expectedHash,
+                changeRepository.findByProductId(1)
+                        .getFirst()
+                        .currentHash()
+        );
+
+        assertDatabaseCounts(1, 1);
+    }
+
+    // IT10
+    @Test
+    void shouldPaginateSnapshotsCorrectly()
+            throws Exception {
+
+        for (int i = 1; i <= 5; i++) {
+
+            sendWebhook(
+                    product(i, 1, "White"),
+                    "NEW"
+            );
+        }
+
+        mockMvc.perform(
+                        get("/api/v1/products")
+                                .param("pageIndex", "0")
+                                .param("pageSize", "2")
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(2))
+                .andExpect(jsonPath("$.items[0].productId").value(1))
+                .andExpect(jsonPath("$.items[1].productId").value(2))
+                .andExpect(jsonPath("$.hasNext").value(true));
+
+        mockMvc.perform(
+                        get("/api/v1/products")
+                                .param("pageIndex", "2")
+                                .param("pageSize", "2")
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].productId").value(5))
+                .andExpect(jsonPath("$.hasNext").value(false));
+
+        mockMvc.perform(
+                        get("/api/v1/products")
+                                .param("pageIndex", "3")
+                                .param("pageSize", "2")
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(0))
+                .andExpect(jsonPath("$.hasNext").value(false));
+
+        assertDatabaseCounts(5, 5);
+    }
+
+    // IT11
+    @Test
+    void shouldApplyCombinedHistoryFilters()
+            throws Exception {
+
+        sendWebhook(
+                product(1, 1, "White"),
+                "NEW"
+        );
+
+        sendWebhook(
+                product(1, 2, "Red"),
+                "UPDATED"
+        );
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL)
+                                .file(workbook(
+                                        product(1, 3, "Blue"),
+                                        product(2, 1, "Green")
+                                ))
+                )
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$.results.UPDATED").value(1)
+                )
+                .andExpect(
+                        jsonPath("$.results.NEW").value(1)
+                );
+
+        mockMvc.perform(
+                        get("/api/v1/changes")
+                                .param("productId", "1")
+                                .param("changeType", "UPDATED")
+                                .param("ingestionSource", "EXCEL")
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].productId").value(1))
+                .andExpect(jsonPath("$.items[0].sourceVersion").value(3))
+                .andExpect(jsonPath("$.items[0].ingestionSource").value("EXCEL"))
+                .andExpect(jsonPath("$.items[0].changeType").value("UPDATED"));
+
+        mockMvc.perform(
+                        get("/api/v1/changes")
+                                .param("productId", "1")
+                                .param("changeType", "NEW")
+                                .param("ingestionSource", "EXCEL")
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(0));
+
+        assertDatabaseCounts(2, 4);
+    }
+
+    // IT12
+    @Test
+    void shouldReturnProductHistoryInDescendingVersionOrder()
+            throws Exception {
+
+        sendWebhook(product(1, 1, "White"), "NEW");
+        sendWebhook(product(1, 2, "Red"), "UPDATED");
+        sendWebhook(product(1, 3, "Blue"), "UPDATED");
+
+        mockMvc.perform(
+                        get("/api/v1/products/1/changes")
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(3))
+                .andExpect(jsonPath("$.items[0].sourceVersion").value(3))
+                .andExpect(jsonPath("$.items[1].sourceVersion").value(2))
+                .andExpect(jsonPath("$.items[2].sourceVersion").value(1))
+                .andExpect(jsonPath("$.hasNext").value(false));
+
+        mockMvc.perform(
+                        get("/api/v1/products/999/changes")
+                )
+                .andExpect(status().isNotFound());
+
+        assertDatabaseCounts(1, 3);
+    }
+
+    // IT13
+    @Test
+    void shouldPaginateGlobalChangeHistory()
+            throws Exception {
+
+        sendWebhook(product(1, 1, "White"), "NEW");
+        sendWebhook(product(2, 1, "Red"), "NEW");
+        sendWebhook(product(3, 1, "Blue"), "NEW");
+
+        mockMvc.perform(
+                        get("/api/v1/changes")
+                                .param("pageIndex", "0")
+                                .param("pageSize", "2")
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(2))
+                .andExpect(jsonPath("$.items[0].productId").value(3))
+                .andExpect(jsonPath("$.items[1].productId").value(2))
+                .andExpect(jsonPath("$.hasNext").value(true));
+
+        mockMvc.perform(
+                        get("/api/v1/changes")
+                                .param("pageIndex", "1")
+                                .param("pageSize", "2")
+                )
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].productId").value(1))
+                .andExpect(jsonPath("$.hasNext").value(false));
+
+        assertDatabaseCounts(3, 3);
+    }
+
+    // IT14
+    @Test
+    void shouldMaintainHashChainAcrossThreeSources()
+            throws Exception {
+
+        var version1 = product(1, 1, "White");
+        var version2 = product(1, 2, "Red");
+        var version3 = product(1, 3, "Blue");
+
+        mockInventory(List.of(version1));
+
+        pollingService.poll();
+
+        sendWebhook(version2, "UPDATED");
+
+        mockMvc.perform(
+                        multipart(EXCEL_URL)
+                                .file(workbook(version3))
+                )
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$.results.UPDATED").value(1)
+                );
+
+        var changes =
+                changeRepository.findByProductId(1);
+
+        assertEquals(3, changes.size());
+
+        assertNull(
+                changes.get(0).previousHash()
+        );
+
+        assertEquals(
+                changes.get(0).currentHash(),
+                changes.get(1).previousHash()
+        );
+
+        assertEquals(
+                changes.get(1).currentHash(),
+                changes.get(2).previousHash()
+        );
+
+        var snapshot = snapshotRepository
+                .findById(1)
+                .orElseThrow();
+
+        assertEquals(
+                changes.get(2).currentHash(),
+                snapshot.contentHash()
+        );
+
+        assertEquals(
+                List.of(
+                        IngestionSource.SCHEDULER,
+                        IngestionSource.WEBHOOK,
+                        IngestionSource.EXCEL
+                ),
+                changes.stream()
+                        .map(change -> change.ingestionSource())
+                        .toList()
+        );
+
+        assertSnapshot(1, 3, "Blue");
+
+        assertDatabaseCounts(1, 3);
+    }
+
+    // ==================================================
+    // Helper methods
+    // ==================================================
+
+    private void mockInventory(
+            List<VersionedProductDto> events
+    ) {
+
+        doReturn(events)
+                .when(inventoryClient)
+                .fetchProducts(0, 100);
+    }
+
+    private void sendWebhook(
+            VersionedProductDto event,
+            String expectedResult
+    ) throws Exception {
+
+        mockMvc.perform(
+                        post(WEBHOOK_URL)
+                                .contentType(
+                                        MediaType.APPLICATION_JSON
+                                )
+                                .content(
+                                        objectMapper.writeValueAsBytes(event)
+                                )
+                )
+                .andExpect(status().isOk())
+                .andExpect(
+                        jsonPath("$.result")
+                                .value(expectedResult)
+                );
+    }
+
+    private void assertDatabaseCounts(
+            long snapshots,
+            long changes
+    ) {
+
+        assertEquals(
+                snapshots,
+                snapshotRepository.count()
+        );
+
+        assertEquals(
+                changes,
+                changeRepository.count()
+        );
+    }
+
+    private void assertSnapshot(
+            int productId,
+            long expectedVersion,
+            String expectedColor
+    ) {
+
+        var snapshot = snapshotRepository
+                .findById(productId)
+                .orElseThrow();
+
+        assertEquals(
+                expectedVersion,
+                snapshot.sourceVersion()
+        );
+
+        assertEquals(
+                expectedColor,
+                snapshot.product().color()
+        );
+    }
+
+    private VersionedProductDto product(
+            int productId,
+            long version,
+            String color
+    ) {
+
+        return new VersionedProductDto(
+                version,
+                NOW.plusSeconds(version),
+                new ProductDto(
+                        productId,
+                        "SKU-" + productId,
+                        "PARTNER-" + productId,
+                        "Integration Test Product",
+                        "Single",
+                        true,
+                        false,
+                        color,
+                        null,
+                        null,
+                        true,
+                        List.of("PCS"),
+                        List.of()
+                )
+        );
+    }
+
+    private MockMultipartFile workbook(
+            VersionedProductDto... events
+    ) throws Exception {
+
+        try (
+                var workbook = new XSSFWorkbook();
+                var output = new ByteArrayOutputStream()
+        ) {
+
+            var sheet = workbook.createSheet("Products");
+
+            var header = sheet.createRow(0);
+
+            for (int i = 0; i < HEADERS.length; i++) {
+
+                header.createCell(i)
+                        .setCellValue(HEADERS[i]);
+            }
+
+            int rowIndex = 1;
+
+            for (var event : events) {
+
+                Row row = sheet.createRow(rowIndex++);
+
+                var product = event.product();
+
+                row.createCell(0)
+                        .setCellValue(product.productId());
+
+                row.createCell(1)
+                        .setCellValue(
+                                Long.toString(event.sourceVersion())
+                        );
+
+                row.createCell(2)
+                        .setCellValue(
+                                event.sourceUpdatedAt().toString()
+                        );
+
+                row.createCell(3)
+                        .setCellValue(product.sku());
+
+                row.createCell(4)
+                        .setCellValue(product.partnerSKU());
+
+                row.createCell(5)
+                        .setCellValue(product.productName());
+
+                row.createCell(6)
+                        .setCellValue(product.assetType());
+
+                row.createCell(7)
+                        .setCellValue(product.hasSerial());
+
+                row.createCell(8)
+                        .setCellValue(product.hasExpiration());
+
+                row.createCell(9)
+                        .setCellValue(product.color());
+
+                row.createCell(10)
+                        .setCellValue(product.size());
+
+                row.createCell(11)
+                        .setCellValue(product.description());
+
+                row.createCell(12)
+                        .setCellValue(product.isActive());
+
+                row.createCell(13)
+                        .setCellValue(
+                                objectMapper.writeValueAsString(
+                                        product.units()
+                                )
+                        );
+
+                row.createCell(14)
+                        .setCellValue(
+                                objectMapper.writeValueAsString(
+                                        product.categories()
+                                )
+                        );
+            }
+
+            workbook.write(output);
+
+            return new MockMultipartFile(
+                    "file",
+                    "products.xlsx",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    output.toByteArray()
+            );
+        }
+    }
+}
