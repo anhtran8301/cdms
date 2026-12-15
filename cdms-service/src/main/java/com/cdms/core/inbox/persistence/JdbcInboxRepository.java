@@ -1,0 +1,237 @@
+package com.cdms.core.inbox.persistence;
+
+import java.time.ZoneOffset;
+import java.util.Objects;
+import java.util.Optional;
+
+import org.springframework.dao.DataRetrievalFailureException;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+
+import com.cdms.contract.product.ProductDto;
+import com.cdms.core.inbox.domain.InboxEvent;
+import com.cdms.core.inbox.domain.InboxStatus;
+import com.cdms.core.inbox.domain.InboxSubmission;
+import com.cdms.core.inbox.domain.InboxSubmissionResult;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+@Repository
+public class JdbcInboxRepository
+        implements InboxRepository {
+
+    private final JdbcClient jdbcClient;
+
+    private final ObjectMapper objectMapper;
+
+    private final InboxEventRowMapper rowMapper;
+
+    public JdbcInboxRepository(
+            JdbcClient jdbcClient,
+            ObjectMapper objectMapper,
+            InboxEventRowMapper rowMapper
+    ) {
+
+        this.jdbcClient = jdbcClient;
+        this.objectMapper = objectMapper;
+        this.rowMapper = rowMapper;
+    }
+
+    @Override
+    public InboxSubmissionResult submit(
+            InboxSubmission submission
+    ) {
+
+        Objects.requireNonNull(submission);
+
+        var event = submission.event();
+
+        Optional<InboxSubmissionResult> inserted =
+                jdbcClient.sql("""
+                        INSERT INTO product_event_inbox (
+                            product_id,
+                            source_version,
+                            ingestion_source,
+                            content_hash,
+                            payload,
+                            source_updated_at,
+                            received_at
+                        )
+                        VALUES (
+                            :productId,
+                            :sourceVersion,
+                            :ingestionSource,
+                            :contentHash,
+                            CAST(:payload AS JSONB),
+                            :sourceUpdatedAt,
+                            :receivedAt
+                        )
+                        ON CONFLICT (
+                            product_id,
+                            source_version,
+                            content_hash
+                        )
+                        DO NOTHING
+                        RETURNING id, status
+                        """)
+                        .param(
+                                "productId",
+                                submission.productId()
+                        )
+                        .param(
+                                "sourceVersion",
+                                submission.sourceVersion()
+                        )
+                        .param(
+                                "ingestionSource",
+                                event.source().name()
+                        )
+                        .param(
+                                "contentHash",
+                                submission.contentHash()
+                        )
+                        .param(
+                                "payload",
+                                serialize(event.data().product())
+                        )
+                        .param(
+                                "sourceUpdatedAt",
+                                event.data()
+                                        .sourceUpdatedAt()
+                                        .atOffset(ZoneOffset.UTC)
+                        )
+                        .param(
+                                "receivedAt",
+                                event.receivedAt()
+                                        .atOffset(ZoneOffset.UTC)
+                        )
+                        .query((rs, rowNum) ->
+                                new InboxSubmissionResult(
+                                        rs.getLong("id"),
+                                        true,
+                                        InboxStatus.valueOf(
+                                                rs.getString("status")
+                                        )
+                                )
+                        )
+                        .optional();
+
+        if (inserted.isPresent()) {
+            return inserted.get();
+        }
+
+        // Separate SQL statement:
+        // READ_COMMITTED can observe the winning insert.
+        return findExistingSubmission(submission);
+    }
+
+    private InboxSubmissionResult findExistingSubmission(
+            InboxSubmission submission
+    ) {
+
+        return jdbcClient.sql("""
+                SELECT id, status
+                FROM product_event_inbox
+                WHERE product_id = :productId
+                  AND source_version = :sourceVersion
+                  AND content_hash = :contentHash
+                """)
+                .param(
+                        "productId",
+                        submission.productId()
+                )
+                .param(
+                        "sourceVersion",
+                        submission.sourceVersion()
+                )
+                .param(
+                        "contentHash",
+                        submission.contentHash()
+                )
+                .query((rs, rowNum) ->
+                        new InboxSubmissionResult(
+                                rs.getLong("id"),
+                                false,
+                                InboxStatus.valueOf(
+                                        rs.getString("status")
+                                )
+                        )
+                )
+                .optional()
+                .orElseThrow(() ->
+                        new DataRetrievalFailureException(
+                                "Conflicting inbox record not found"
+                        )
+                );
+    }
+
+    @Override
+    public Optional<InboxEvent> findById(
+            long inboxId
+    ) {
+
+        if (inboxId <= 0) {
+            throw new IllegalArgumentException(
+                    "Inbox ID must be positive"
+            );
+        }
+
+        return jdbcClient.sql("""
+                SELECT *
+                FROM product_event_inbox
+                WHERE id = :id
+                """)
+                .param("id", inboxId)
+                .query(rowMapper)
+                .optional();
+    }
+
+    @Override
+    public Optional<InboxEvent> findByIdentity(
+            int productId,
+            long sourceVersion,
+            String contentHash
+    ) {
+
+        return jdbcClient.sql("""
+                SELECT *
+                FROM product_event_inbox
+                WHERE product_id = :productId
+                  AND source_version = :sourceVersion
+                  AND content_hash = :contentHash
+                """)
+                .param("productId", productId)
+                .param("sourceVersion", sourceVersion)
+                .param("contentHash", contentHash)
+                .query(rowMapper)
+                .optional();
+    }
+
+    @Override
+    public long count() {
+
+        return jdbcClient.sql("""
+                SELECT COUNT(*)
+                FROM product_event_inbox
+                """)
+                .query(Long.class)
+                .single();
+    }
+
+    private String serialize(ProductDto product) {
+
+        try {
+
+            return objectMapper.writeValueAsString(
+                    product
+            );
+
+        } catch (JsonProcessingException exception) {
+
+            throw new IllegalStateException(
+                    "Unable to serialize inbox payload",
+                    exception
+            );
+        }
+    }
+}
