@@ -1,5 +1,6 @@
 package com.cdms.core.inbox.persistence;
 
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Objects;
 import java.util.Optional;
@@ -7,8 +8,10 @@ import java.util.Optional;
 import org.springframework.dao.DataRetrievalFailureException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import com.cdms.contract.product.ProductDto;
+import com.cdms.core.change.domain.ProcessingResult;
 import com.cdms.core.inbox.domain.InboxEvent;
 import com.cdms.core.inbox.domain.InboxStatus;
 import com.cdms.core.inbox.domain.InboxSubmission;
@@ -231,6 +234,112 @@ public class JdbcInboxRepository
             throw new IllegalStateException(
                     "Unable to serialize inbox payload",
                     exception
+            );
+        }
+    }
+
+    @Override
+    public Optional<InboxEvent> claimNext() {
+
+        requireActiveTransaction();
+
+        return jdbcClient.sql("""
+                SELECT *
+                FROM product_event_inbox
+                WHERE status IN ('PENDING', 'RETRY')
+                AND next_retry_at <= NOW()
+                ORDER BY next_retry_at ASC, id ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+                """)
+                .query(rowMapper)
+                .optional();
+    }
+
+    @Override
+    public void markProcessing(long inboxId) {
+
+        requireActiveTransaction();
+
+        int updated = jdbcClient.sql("""
+                UPDATE product_event_inbox
+                SET status = 'PROCESSING'
+                WHERE id = :id
+                AND status IN ('PENDING', 'RETRY')
+                AND next_retry_at <= NOW()
+                """)
+                .param("id", inboxId)
+                .update();
+
+        requireSingleUpdatedRow(
+                updated,
+                inboxId,
+                "mark PROCESSING"
+        );
+    }
+
+    @Override
+    public void markCompleted(
+            long inboxId,
+            ProcessingResult result,
+            Instant processedAt
+    ) {
+
+        requireActiveTransaction();
+
+        Objects.requireNonNull(result);
+        Objects.requireNonNull(processedAt);
+
+        int updated = jdbcClient.sql("""
+                UPDATE product_event_inbox
+                SET status = 'COMPLETED',
+                    processing_result = :result,
+                    processed_at = :processedAt,
+                    last_error = NULL
+                WHERE id = :id
+                AND status = 'PROCESSING'
+                """)
+                .param("id", inboxId)
+                .param("result", result.name())
+                .param(
+                        "processedAt",
+                        processedAt.atOffset(ZoneOffset.UTC)
+                )
+                .update();
+
+        requireSingleUpdatedRow(
+                updated,
+                inboxId,
+                "mark COMPLETED"
+        );
+    }
+
+    private void requireActiveTransaction() {
+
+        if (!TransactionSynchronizationManager
+                .isActualTransactionActive()) {
+
+            throw new IllegalStateException(
+                    "Inbox processing requires "
+                            + "an active database transaction"
+            );
+        }
+    }
+
+    private void requireSingleUpdatedRow(
+            int updated,
+            long inboxId,
+            String operation
+    ) {
+
+        if (updated != 1) {
+
+            throw new DataRetrievalFailureException(
+                    "Unable to " + operation
+                            + " for inbox event "
+                            + inboxId
+                            + "; affected rows: "
+                            + updated
             );
         }
     }
