@@ -60,3 +60,12 @@ cdms:
     max-file-size: ${CDMS_EXCEL_MAX_FILE_SIZE:10MB}
     max-rows: ${CDMS_EXCEL_MAX_ROWS:10000}
     sheet-name: Products
+
+  inbox:
+    worker:
+      enabled: ${CDMS_INBOX_WORKER_ENABLED:false}
+      worker-count: ${CDMS_INBOX_WORKER_COUNT:4}
+      initial-delay: ${CDMS_INBOX_WORKER_INITIAL_DELAY:1s}
+      poll-interval: ${CDMS_INBOX_WORKER_POLL_INTERVAL:1s}
+      max-events-per-cycle: ${CDMS_INBOX_WORKER_MAX_EVENTS_PER_CYCLE:25}
+      shutdown-timeout: ${CDMS_INBOX_WORKER_SHUTDOWN_TIMEOUT:30s}
