@@ -52,6 +52,7 @@ public class InboxFailureService {
         boolean updated = repository.recordFailure(
                 event.id(),
                 event.attemptCount(),
+                event.nextRetryAt(),
                 decision,
                 Instant.now(clock),
                 failure.getClass().getSimpleName()

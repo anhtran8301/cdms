@@ -2,6 +2,9 @@ package com.cdms.core.inbox.persistence;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -16,6 +19,8 @@ import com.cdms.core.inbox.domain.InboxEvent;
 import com.cdms.core.inbox.domain.InboxStatus;
 import com.cdms.core.inbox.domain.InboxSubmission;
 import com.cdms.core.inbox.domain.InboxSubmissionResult;
+import com.cdms.core.inbox.management.InboxEventQuery;
+import com.cdms.core.inbox.management.InboxReplayResult;
 import com.cdms.core.inbox.retry.RetryDecision;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -346,64 +351,190 @@ public class JdbcInboxRepository
     }
 
     @Override
-        public boolean recordFailure(
-                long inboxId,
-                int expectedAttemptCount,
-                RetryDecision decision,
-                Instant failedAt,
-                String lastError
-        ) {
+public boolean recordFailure(
+        long inboxId,
+        int expectedAttemptCount,
+        Instant expectedNextRetryAt,
+        RetryDecision decision,
+        Instant failedAt,
+        String lastError
+) {
 
-        requireActiveTransaction();
+    requireActiveTransaction();
 
-        Objects.requireNonNull(decision);
-        Objects.requireNonNull(failedAt);
-        Objects.requireNonNull(lastError);
+    Objects.requireNonNull(expectedNextRetryAt);
+    Objects.requireNonNull(decision);
+    Objects.requireNonNull(failedAt);
+    Objects.requireNonNull(lastError);
 
-        if (decision.attemptCount()
-                != Math.addExact(expectedAttemptCount, 1)) {
+    if (decision.attemptCount()
+            != Math.addExact(expectedAttemptCount, 1)) {
 
-                throw new IllegalArgumentException(
-                        "Invalid attempt count transition"
-                );
-        }
+        throw new IllegalArgumentException(
+                "Invalid attempt count transition"
+        );
+    }
 
-        var nextRetryAt = failedAt.plus(decision.delay());
+    var nextRetryAt = failedAt.plus(decision.delay());
 
-        int updated = jdbcClient.sql("""
-                UPDATE product_event_inbox
-                SET status = :status,
-                        attempt_count = :attemptCount,
-                        next_retry_at = :nextRetryAt,
-                        last_error = :lastError,
-                        processing_result = NULL,
-                        processed_at = CASE
-                        WHEN :status = 'DEAD'
-                        THEN CAST(:failedAt AS TIMESTAMPTZ)
-                        ELSE NULL
-                        END
-                WHERE id = :id
-                AND status IN ('PENDING', 'RETRY')
-                AND attempt_count = :expectedAttemptCount
-                """)
-                .param("id", inboxId)
-                .param("status", decision.status().name())
-                .param("attemptCount", decision.attemptCount())
-                .param(
-                        "nextRetryAt",
-                        nextRetryAt.atOffset(ZoneOffset.UTC)
-                )
-                .param(
-                        "failedAt",
-                        failedAt.atOffset(ZoneOffset.UTC)
-                )
-                .param("lastError", lastError)
-                .param(
-                        "expectedAttemptCount",
-                        expectedAttemptCount
-                )
-                .update();
+    int updated = jdbcClient.sql("""
+            UPDATE product_event_inbox
+            SET status = :status,
+                attempt_count = :attemptCount,
+                next_retry_at = GREATEST(
+                    CAST(:nextRetryAt AS TIMESTAMPTZ),
+                    next_retry_at + INTERVAL '1 microsecond'
+                ),
+                last_error = :lastError,
+                processing_result = NULL,
+                processed_at = CASE
+                    WHEN :status = 'DEAD'
+                    THEN CAST(:failedAt AS TIMESTAMPTZ)
+                    ELSE NULL
+                END
+            WHERE id = :id
+              AND status IN ('PENDING', 'RETRY')
+              AND attempt_count = :expectedAttemptCount
+              AND next_retry_at = :expectedNextRetryAt
+            """)
+            .param("id", inboxId)
+            .param("status", decision.status().name())
+            .param("attemptCount", decision.attemptCount())
+            .param(
+                    "nextRetryAt",
+                    nextRetryAt.atOffset(ZoneOffset.UTC)
+            )
+            .param(
+                    "failedAt",
+                    failedAt.atOffset(ZoneOffset.UTC)
+            )
+            .param("lastError", lastError)
+            .param(
+                    "expectedAttemptCount",
+                    expectedAttemptCount
+            )
+            .param(
+                    "expectedNextRetryAt",
+                    expectedNextRetryAt.atOffset(
+                            ZoneOffset.UTC
+                    )
+            )
+            .update();
 
-        return updated == 1;
-        }
+    return updated == 1;
+}
+
+        @Override
+public List<InboxEvent> findEvents(
+        InboxEventQuery query
+) {
+
+    Objects.requireNonNull(query);
+
+    StringBuilder sql = new StringBuilder("""
+            SELECT *
+            FROM product_event_inbox
+            WHERE 1 = 1
+            """);
+
+    Map<String, Object> params = new HashMap<>();
+
+    if (query.status() != null) {
+
+        sql.append("""
+                AND status = :status
+                """);
+
+        params.put(
+                "status",
+                query.status().name()
+        );
+    }
+
+    if (query.productId() != null) {
+
+        sql.append("""
+                AND product_id = :productId
+                """);
+
+        params.put(
+                "productId",
+                query.productId()
+        );
+    }
+
+    sql.append("""
+            ORDER BY id DESC
+            LIMIT :limit
+            OFFSET :offset
+            """);
+
+    params.put(
+            "limit",
+            query.page().fetchLimit()
+    );
+
+    params.put(
+            "offset",
+            query.page().offset()
+    );
+
+    return jdbcClient.sql(sql.toString())
+            .params(params)
+            .query(rowMapper)
+            .list();
+}
+
+@Override
+public Optional<InboxReplayResult> replayDead(
+        long inboxId
+) {
+
+    requireActiveTransaction();
+
+    if (inboxId <= 0) {
+
+        throw new IllegalArgumentException(
+                "Inbox ID must be positive"
+        );
+    }
+
+    return jdbcClient.sql("""
+            UPDATE product_event_inbox
+            SET status = 'PENDING',
+                attempt_count = 0,
+                next_retry_at = GREATEST(
+                    clock_timestamp(),
+                    next_retry_at + INTERVAL '1 microsecond'
+                ),
+                last_error = NULL,
+                processing_result = NULL,
+                processed_at = NULL
+            WHERE id = :id
+              AND status = 'DEAD'
+            RETURNING
+                id,
+                status,
+                attempt_count,
+                next_retry_at
+            """)
+            .param("id", inboxId)
+            .query((rs, rowNum) ->
+                    new InboxReplayResult(
+                            rs.getLong("id"),
+
+                            InboxStatus.valueOf(
+                                    rs.getString("status")
+                            ),
+
+                            rs.getInt("attempt_count"),
+
+                            rs.getObject(
+                                    "next_retry_at",
+                                    java.time.OffsetDateTime.class
+                            ).toInstant()
+                    )
+            )
+            .optional();
+}
 }
