@@ -222,12 +222,15 @@ class IngestionIntegrationTest {
         mockMvc.perform(
                         multipart(EXCEL_URL).file(file)
                 )
-                .andExpect(status().isOk())
+                .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.totalRows").value(1))
-                .andExpect(jsonPath("$.processedRows").value(1))
+                .andExpect(jsonPath("$.submittedRows").value(1))
                 .andExpect(jsonPath("$.failedRows").value(0))
-                .andExpect(jsonPath("$.results.NEW").value(1));
+                .andExpect(jsonPath("$.newlyAccepted").value(1));
 
+        assertDatabaseCounts(0, 0);
+        assertEquals(1L, inboxRepository.count());
+        processNext(ProcessingResult.NEW);
         assertDatabaseCounts(1, 1);
 
         assertSnapshot(1, 1, "White");
@@ -263,12 +266,14 @@ class IngestionIntegrationTest {
                         multipart(EXCEL_URL)
                                 .file(workbook(event))
                 )
-                .andExpect(status().isOk())
+                .andExpect(status().isAccepted())
                 .andExpect(
-                        jsonPath("$.results.DUPLICATE")
+                        jsonPath("$.duplicateSubmissions")
                                 .value(1)
                 );
 
+        assertEquals(1L, inboxRepository.count());
+        assertTrue(coordinator.processNext().isEmpty());
         assertDatabaseCounts(1, 1);
 
         assertEquals(
@@ -288,12 +293,14 @@ class IngestionIntegrationTest {
         var excelFile = workbook(event);
         mockInventory(List.of(event));
 
+        var ready = new CountDownLatch(3);
         var start = new CountDownLatch(1);
         var executor = Executors.newFixedThreadPool(3);
 
         try {
             Callable<Boolean> schedulerTask = () -> {
-                start.await();
+                ready.countDown();
+                assertTrue(start.await(10, TimeUnit.SECONDS));
                 var summary = pollingService.poll();
                 assertEquals(1L, summary.productsFetched());
                 assertEquals(1L, summary.totalSubmitted());
@@ -301,50 +308,61 @@ class IngestionIntegrationTest {
             };
 
             Callable<InboxSubmissionResult> webhookTask = () -> {
-                start.await();
+                ready.countDown();
+                assertTrue(start.await(10, TimeUnit.SECONDS));
                 return submitWebhook(event);
             };
 
-            Callable<Void> excelTask = () -> {
-                start.await();
-                mockMvc.perform(multipart(EXCEL_URL).file(excelFile))
-                        .andExpect(status().isOk())
-                        .andExpect(jsonPath("$.processedRows").value(1))
+            Callable<Boolean> excelTask = () -> {
+                ready.countDown();
+                assertTrue(start.await(10, TimeUnit.SECONDS));
+                var response = mockMvc.perform(multipart(EXCEL_URL).file(excelFile))
+                        .andExpect(status().isAccepted())
+                        .andExpect(jsonPath("$.totalRows").value(1))
+                        .andExpect(jsonPath("$.submittedRows").value(1))
                         .andExpect(jsonPath("$.failedRows").value(0))
-                        .andExpect(jsonPath("$.results.NEW").value(1));
-                return null;
+                        .andReturn().getResponse().getContentAsString();
+                var summary = objectMapper.readTree(response);
+                long accepted = summary.get("newlyAccepted").asLong();
+                long duplicates = summary.get("duplicateSubmissions").asLong();
+                assertTrue(accepted == 0 || accepted == 1);
+                assertEquals(1L, accepted + duplicates);
+                return accepted == 1;
             };
 
             var schedulerFuture = executor.submit(schedulerTask);
             var webhookFuture = executor.submit(webhookTask);
             var excelFuture = executor.submit(excelTask);
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
             start.countDown();
 
             boolean schedulerAccepted = schedulerFuture.get(30, TimeUnit.SECONDS);
             var webhook = webhookFuture.get(30, TimeUnit.SECONDS);
-            excelFuture.get(30, TimeUnit.SECONDS);
+            boolean excelAccepted = excelFuture.get(30, TimeUnit.SECONDS);
 
-            // Exactly one of the two asynchronous adapters inserts the event.
             assertEquals(1, (schedulerAccepted ? 1 : 0)
-                    + (webhook.newlyAccepted() ? 1 : 0));
+                    + (webhook.newlyAccepted() ? 1 : 0)
+                    + (excelAccepted ? 1 : 0));
             assertEquals(1L, inboxRepository.count());
+            assertDatabaseCounts(0, 0);
 
+            var expectedSource = schedulerAccepted ? IngestionSource.SCHEDULER
+                    : webhook.newlyAccepted() ? IngestionSource.WEBHOOK
+                    : IngestionSource.EXCEL;
             var stored = inboxRepository.findById(webhook.inboxId()).orElseThrow();
             assertEquals(InboxStatus.PENDING, stored.status());
-            assertEquals(schedulerAccepted ? IngestionSource.SCHEDULER
-                    : IngestionSource.WEBHOOK, stored.ingestionSource());
+            assertEquals(expectedSource, stored.ingestionSource());
+            assertEquals(contentHasher.hash(event.product()), stored.contentHash());
 
-            // Excel is still synchronous; background workers are disabled.
-            assertDatabaseCounts(1, 1);
-            var result = processNext(ProcessingResult.DUPLICATE);
+            var result = processNext(ProcessingResult.NEW);
             assertEquals(webhook.inboxId(), result.inboxId());
             assertTrue(coordinator.processNext().isEmpty());
-
             assertDatabaseCounts(1, 1);
             assertSnapshot(1, 1, "White");
-            assertEquals(IngestionSource.EXCEL,
+            assertEquals(expectedSource,
                     changeRepository.findByProductId(1).getFirst().ingestionSource());
         } finally {
+            start.countDown();
             executor.shutdownNow();
             assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
         }
@@ -376,12 +394,15 @@ class IngestionIntegrationTest {
                                         product(1, 1, "White")
                                 ))
                 )
-                .andExpect(status().isOk())
+                .andExpect(status().isAccepted())
                 .andExpect(
-                        jsonPath("$.results.STALE")
+                        jsonPath("$.newlyAccepted")
                                 .value(1)
                 );
 
+        processNext(ProcessingResult.STALE);
+        assertEquals(3L, inboxRepository.count());
+        assertTrue(coordinator.processNext().isEmpty());
         assertSnapshot(1, 3, "Blue");
 
         assertDatabaseCounts(1, 1);
@@ -401,29 +422,35 @@ class IngestionIntegrationTest {
         mockMvc.perform(
                         multipart(EXCEL_URL).file(file)
                 )
-                .andExpect(status().isOk())
+                .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.totalRows").value(3))
-                .andExpect(jsonPath("$.processedRows").value(2))
+                .andExpect(jsonPath("$.submittedRows").value(2))
                 .andExpect(jsonPath("$.failedRows").value(1))
-                .andExpect(jsonPath("$.results.NEW").value(2))
+                .andExpect(jsonPath("$.newlyAccepted").value(2))
                 .andExpect(
                         jsonPath("$.errors[0].rowNumber")
                                 .value(3)
                 );
 
-        assertDatabaseCounts(2, 2);
+        assertDatabaseCounts(0, 0);
+        assertEquals(2L, inboxRepository.count());
 
         mockMvc.perform(
                         multipart(EXCEL_URL).file(file)
                 )
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.processedRows").value(2))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.submittedRows").value(2))
                 .andExpect(jsonPath("$.failedRows").value(1))
                 .andExpect(
-                        jsonPath("$.results.DUPLICATE")
+                        jsonPath("$.duplicateSubmissions")
                                 .value(2)
                 );
 
+        assertDatabaseCounts(0, 0);
+        assertEquals(2L, inboxRepository.count());
+        processNext(ProcessingResult.NEW);
+        processNext(ProcessingResult.NEW);
+        assertTrue(coordinator.processNext().isEmpty());
         assertDatabaseCounts(2, 2);
 
         assertSnapshot(1, 1, "White");
@@ -473,15 +500,17 @@ class IngestionIntegrationTest {
                         .contentHash()
         );
 
+        var existing = inboxRepository.findByIdentity(1, 1L, expectedHash).orElseThrow();
+        assertEquals(expectedHash, existing.contentHash());
         sendWebhook(event, "DUPLICATE");
 
         mockMvc.perform(
                         multipart(EXCEL_URL)
                                 .file(workbook(event))
                 )
-                .andExpect(status().isOk())
+                .andExpect(status().isAccepted())
                 .andExpect(
-                        jsonPath("$.results.DUPLICATE")
+                        jsonPath("$.duplicateSubmissions")
                                 .value(1)
                 );
 
@@ -499,6 +528,8 @@ class IngestionIntegrationTest {
                         .currentHash()
         );
 
+        assertEquals(1L, inboxRepository.count());
+        assertTrue(coordinator.processNext().isEmpty());
         assertDatabaseCounts(1, 1);
     }
 
@@ -570,13 +601,17 @@ class IngestionIntegrationTest {
                                         product(2, 1, "Green")
                                 ))
                 )
-                .andExpect(status().isOk())
-                .andExpect(
-                        jsonPath("$.results.UPDATED").value(1)
-                )
-                .andExpect(
-                        jsonPath("$.results.NEW").value(1)
-                );
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.newlyAccepted").value(2))
+                .andExpect(jsonPath("$.duplicateSubmissions").value(0));
+
+        assertDatabaseCounts(1, 2);
+        // Process both rows; their product IDs are independent.
+        var first = coordinator.processNext().orElseThrow();
+        var second = coordinator.processNext().orElseThrow();
+        assertEquals(java.util.Set.of(ProcessingResult.UPDATED, ProcessingResult.NEW),
+                java.util.Set.of(first.outcome().result(), second.outcome().result()));
+        assertTrue(coordinator.processNext().isEmpty());
 
         mockMvc.perform(
                         get("/api/v1/changes")
@@ -683,10 +718,14 @@ class IngestionIntegrationTest {
                         multipart(EXCEL_URL)
                                 .file(workbook(version3))
                 )
-                .andExpect(status().isOk())
+                .andExpect(status().isAccepted())
                 .andExpect(
-                        jsonPath("$.results.UPDATED").value(1)
+                        jsonPath("$.newlyAccepted").value(1)
                 );
+
+        processNext(ProcessingResult.UPDATED);
+        assertEquals(3L, inboxRepository.count());
+        assertTrue(coordinator.processNext().isEmpty());
 
         var changes =
                 changeRepository.findByProductId(1);
