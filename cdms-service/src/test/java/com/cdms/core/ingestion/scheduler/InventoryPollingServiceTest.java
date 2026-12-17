@@ -1,3 +1,4 @@
+
 package com.cdms.core.ingestion.scheduler;
 
 import java.net.URI;
@@ -26,11 +27,11 @@ import static org.mockito.Mockito.when;
 
 import com.cdms.contract.product.ProductDto;
 import com.cdms.contract.product.VersionedProductDto;
-import com.cdms.core.change.application.ProductProcessingService;
 import com.cdms.core.change.domain.IngestionSource;
-import com.cdms.core.change.domain.ProcessingOutcome;
-import com.cdms.core.change.domain.ProcessingResult;
 import com.cdms.core.change.domain.ProductEvent;
+import com.cdms.core.inbox.application.InboxSubmissionService;
+import com.cdms.core.inbox.domain.InboxStatus;
+import com.cdms.core.inbox.domain.InboxSubmissionResult;
 import com.cdms.core.ingestion.inventory.InventoryClient;
 import com.cdms.core.ingestion.inventory.InventoryClientException;
 import com.cdms.core.ingestion.inventory.InventoryClientProperties;
@@ -43,8 +44,8 @@ class InventoryPollingServiceTest {
     private final InventoryClient inventoryClient =
             mock(InventoryClient.class);
 
-    private final ProductProcessingService processingService =
-            mock(ProductProcessingService.class);
+    private final InboxSubmissionService submissionService =
+            mock(InboxSubmissionService.class);
 
     private InventoryPollingService service;
 
@@ -69,30 +70,30 @@ class InventoryPollingServiceTest {
 
         service = new InventoryPollingService(
                 inventoryClient,
-                processingService,
+                submissionService,
                 inventoryProperties,
                 pollingProperties,
                 Clock.fixed(NOW, ZoneOffset.UTC)
         );
 
-        when(processingService.process(any()))
+        // Default behavior: every submission is newly accepted.
+        when(submissionService.submit(any()))
                 .thenAnswer(invocation -> {
 
                     ProductEvent event =
                             invocation.getArgument(0);
 
-                    return new ProcessingOutcome(
+                    return new InboxSubmissionResult(
                             event.productId(),
-                            event.sourceVersion(),
-                            null,
-                            event.sourceVersion(),
-                            ProcessingResult.NEW
+                            true,
+                            InboxStatus.PENDING
                     );
                 });
     }
 
+    // TC01
     @Test
-    void shouldProcessSingleShortPage() {
+    void shouldSubmitSingleShortPage() {
 
         when(inventoryClient.fetchProducts(0, 2))
                 .thenReturn(List.of(product(1)));
@@ -100,19 +101,21 @@ class InventoryPollingServiceTest {
         var summary = service.poll();
 
         assertEquals(1, summary.pagesFetched());
-        assertEquals(1L, summary.productsProcessed());
+        assertEquals(1L, summary.productsFetched());
+        assertEquals(1L, summary.newlyAccepted());
+        assertEquals(0L, summary.duplicateSubmissions());
+        assertEquals(1L, summary.totalSubmitted());
 
-        assertEquals(
-                1L,
-                summary.count(ProcessingResult.NEW)
-        );
+        verify(submissionService, times(1))
+                .submit(any());
 
         verify(inventoryClient, never())
                 .fetchProducts(1, 2);
     }
 
+    // TC02
     @Test
-    void shouldProcessMultiplePages() {
+    void shouldSubmitMultiplePages() {
 
         when(inventoryClient.fetchProducts(0, 2))
                 .thenReturn(List.of(
@@ -126,20 +129,19 @@ class InventoryPollingServiceTest {
         var summary = service.poll();
 
         assertEquals(2, summary.pagesFetched());
-        assertEquals(3L, summary.productsProcessed());
+        assertEquals(3L, summary.productsFetched());
+        assertEquals(3L, summary.newlyAccepted());
+        assertEquals(0L, summary.duplicateSubmissions());
+        assertEquals(3L, summary.totalSubmitted());
 
-        assertEquals(
-                3L,
-                summary.count(ProcessingResult.NEW)
-        );
-
-        verify(processingService, times(3))
-                .process(any());
+        verify(submissionService, times(3))
+                .submit(any());
 
         verify(inventoryClient, never())
                 .fetchProducts(2, 2);
     }
 
+    // TC03
     @Test
     void shouldStopOnEmptyPage() {
 
@@ -149,11 +151,18 @@ class InventoryPollingServiceTest {
         var summary = service.poll();
 
         assertEquals(1, summary.pagesFetched());
-        assertEquals(0L, summary.productsProcessed());
+        assertEquals(0L, summary.productsFetched());
+        assertEquals(0L, summary.newlyAccepted());
+        assertEquals(0L, summary.duplicateSubmissions());
+        assertEquals(0L, summary.totalSubmitted());
 
-        verifyNoInteractions(processingService);
+        verifyNoInteractions(submissionService);
+
+        verify(inventoryClient, never())
+                .fetchProducts(1, 2);
     }
 
+    // TC04
     @Test
     void shouldFetchEmptyPageAfterFullPage() {
 
@@ -169,12 +178,21 @@ class InventoryPollingServiceTest {
         var summary = service.poll();
 
         assertEquals(2, summary.pagesFetched());
-        assertEquals(2L, summary.productsProcessed());
+        assertEquals(2L, summary.productsFetched());
+        assertEquals(2L, summary.newlyAccepted());
+        assertEquals(0L, summary.duplicateSubmissions());
+
+        verify(submissionService, times(2))
+                .submit(any());
 
         verify(inventoryClient)
                 .fetchProducts(1, 2);
+
+        verify(inventoryClient, never())
+                .fetchProducts(2, 2);
     }
 
+    // TC05
     @Test
     void shouldCreateSchedulerProductEvents() {
 
@@ -189,8 +207,8 @@ class InventoryPollingServiceTest {
                 ProductEvent.class
         );
 
-        verify(processingService)
-                .process(captor.capture());
+        verify(submissionService)
+                .submit(captor.capture());
 
         var event = captor.getValue();
 
@@ -203,58 +221,51 @@ class InventoryPollingServiceTest {
         assertEquals(NOW, event.receivedAt());
     }
 
+    // TC06
     @Test
-void shouldAggregateProcessingResults() {
+    void shouldAggregateSubmissionResults() {
 
-    when(inventoryClient.fetchProducts(0, 2))
-            .thenReturn(List.of(
-                    product(1),
-                    product(2)
-            ));
+        when(inventoryClient.fetchProducts(0, 2))
+                .thenReturn(List.of(
+                        product(1),
+                        product(2)
+                ));
 
-    when(inventoryClient.fetchProducts(1, 2))
-            .thenReturn(List.of(product(3)));
+        when(inventoryClient.fetchProducts(1, 2))
+                .thenReturn(List.of(product(3)));
 
-    doReturn(
-            new ProcessingOutcome(
-                    1, 1, null, 1,
-                    ProcessingResult.NEW
-            ),
-            new ProcessingOutcome(
-                    2, 2, 1L, 2,
-                    ProcessingResult.UPDATED
-            ),
-            new ProcessingOutcome(
-                    3, 1, 1L, 1,
-                    ProcessingResult.DUPLICATE
-            )
-    ).when(processingService).process(any());
+        doReturn(
+                new InboxSubmissionResult(
+                        101L,
+                        true,
+                        InboxStatus.PENDING
+                ),
+                new InboxSubmissionResult(
+                        102L,
+                        true,
+                        InboxStatus.PENDING
+                ),
+                new InboxSubmissionResult(
+                        103L,
+                        false,
+                        InboxStatus.COMPLETED
+                )
+        ).when(submissionService).submit(any());
 
-    var summary = service.poll();
+        var summary = service.poll();
 
-    assertEquals(3L, summary.productsProcessed());
+        assertEquals(2, summary.pagesFetched());
+        assertEquals(3L, summary.productsFetched());
 
-    assertEquals(
-            1L,
-            summary.count(ProcessingResult.NEW)
-    );
+        assertEquals(2L, summary.newlyAccepted());
+        assertEquals(1L, summary.duplicateSubmissions());
+        assertEquals(3L, summary.totalSubmitted());
 
-    assertEquals(
-            1L,
-            summary.count(ProcessingResult.UPDATED)
-    );
+        verify(submissionService, times(3))
+                .submit(any());
+    }
 
-    assertEquals(
-            1L,
-            summary.count(ProcessingResult.DUPLICATE)
-    );
-
-    assertEquals(
-            0L,
-            summary.count(ProcessingResult.CONFLICT)
-    );
-}
-
+    // TC07
     @Test
     void shouldPropagateInventoryFailure() {
 
@@ -270,36 +281,41 @@ void shouldAggregateProcessingResults() {
                 service::poll
         );
 
-        verifyNoInteractions(processingService);
+        verifyNoInteractions(submissionService);
+
+        verify(inventoryClient, never())
+                .fetchProducts(1, 2);
     }
 
+    // TC08
     @Test
-void shouldStopWhenProductProcessingFails() {
+    void shouldStopWhenInboxSubmissionFails() {
 
-    when(inventoryClient.fetchProducts(0, 2))
-            .thenReturn(List.of(
-                    product(1),
-                    product(2)
-            ));
+        when(inventoryClient.fetchProducts(0, 2))
+                .thenReturn(List.of(
+                        product(1),
+                        product(2)
+                ));
 
-    doThrow(
-            new IllegalStateException(
-                    "Database unavailable"
-            )
-    ).when(processingService).process(any());
+        doThrow(
+                new IllegalStateException(
+                        "Database unavailable"
+                )
+        ).when(submissionService).submit(any());
 
-    assertThrows(
-            IllegalStateException.class,
-            service::poll
-    );
+        assertThrows(
+                IllegalStateException.class,
+                service::poll
+        );
 
-    verify(processingService, times(1))
-            .process(any());
+        verify(submissionService, times(1))
+                .submit(any());
 
-    verify(inventoryClient, never())
-            .fetchProducts(1, 2);
-}
+        verify(inventoryClient, never())
+                .fetchProducts(1, 2);
+    }
 
+    // TC09
     @Test
     void shouldEnforceMaximumPageLimit() {
 
@@ -312,17 +328,21 @@ void shouldStopWhenProductProcessingFails() {
         ));
 
         assertThrows(
-                InventoryClientException.class,
+                IllegalStateException.class,
                 service::poll
         );
 
         verify(inventoryClient, times(3))
                 .fetchProducts(anyInt(), eq(2));
 
+        verify(submissionService, times(6))
+                .submit(any());
+
         verify(inventoryClient, never())
                 .fetchProducts(3, 2);
     }
 
+    // TC10
     @Test
     void shouldRejectOversizedPage() {
 
@@ -338,7 +358,104 @@ void shouldStopWhenProductProcessingFails() {
                 service::poll
         );
 
-        verifyNoInteractions(processingService);
+        verifyNoInteractions(submissionService);
+
+        verify(inventoryClient, never())
+                .fetchProducts(1, 2);
+    }
+
+    // TC11 - New
+    @Test
+    void shouldCountAllDuplicateSubmissions() {
+
+        when(inventoryClient.fetchProducts(0, 2))
+                .thenReturn(List.of(
+                        product(1),
+                        product(2)
+                ));
+
+        when(inventoryClient.fetchProducts(1, 2))
+                .thenReturn(List.of(product(3)));
+
+        doReturn(
+                new InboxSubmissionResult(
+                        101L,
+                        false,
+                        InboxStatus.PENDING
+                ),
+                new InboxSubmissionResult(
+                        102L,
+                        false,
+                        InboxStatus.COMPLETED
+                ),
+                new InboxSubmissionResult(
+                        103L,
+                        false,
+                        InboxStatus.RETRY
+                )
+        ).when(submissionService).submit(any());
+
+        var summary = service.poll();
+
+        assertEquals(2, summary.pagesFetched());
+        assertEquals(3L, summary.productsFetched());
+
+        assertEquals(0L, summary.newlyAccepted());
+        assertEquals(3L, summary.duplicateSubmissions());
+        assertEquals(3L, summary.totalSubmitted());
+
+        verify(submissionService, times(3))
+                .submit(any());
+    }
+
+    // TC12 - New
+    @Test
+    void shouldStopAfterPartialSubmissionFailure() {
+
+        when(inventoryClient.fetchProducts(0, 2))
+                .thenReturn(List.of(
+                        product(1),
+                        product(2)
+                ));
+
+        doReturn(
+                new InboxSubmissionResult(
+                        101L,
+                        true,
+                        InboxStatus.PENDING
+                )
+        ).doThrow(
+                new IllegalStateException(
+                        "Database unavailable"
+                )
+        ).when(submissionService).submit(any());
+
+        assertThrows(
+                IllegalStateException.class,
+                service::poll
+        );
+
+        var captor = ArgumentCaptor.forClass(
+                ProductEvent.class
+        );
+
+        verify(submissionService, times(2))
+                .submit(captor.capture());
+
+        var submittedEvents = captor.getAllValues();
+
+        assertEquals(
+                1,
+                submittedEvents.get(0).productId()
+        );
+
+        assertEquals(
+                2,
+                submittedEvents.get(1).productId()
+        );
+
+        verify(inventoryClient, never())
+                .fetchProducts(1, 2);
     }
 
     private VersionedProductDto product(int id) {
@@ -346,6 +463,7 @@ void shouldStopWhenProductProcessingFails() {
         return new VersionedProductDto(
                 1L,
                 NOW,
+
                 new ProductDto(
                         id,
                         "PHONE-" + id,

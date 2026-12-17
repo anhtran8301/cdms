@@ -8,8 +8,6 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import com.cdms.core.change.domain.ProcessingResult;
-
 @Component
 @ConditionalOnProperty(
         prefix = "cdms.polling",
@@ -57,26 +55,23 @@ public class InventoryPollingScheduler {
 
             log.info("Inventory polling started");
 
-            PollingSummary summary =
-                    pollingService.poll();
+            var summary = pollingService.poll();
+
 
             log.info(
-                    """
-                    Inventory polling completed: \
-                    pages={}, processed={}, new={}, \
-                    updated={}, duplicate={}, stale={}, \
-                    conflict={}, noChange={}, durationMs={}
-                    """,
-                    summary.pagesFetched(),
-                    summary.productsProcessed(),
-                    summary.count(ProcessingResult.NEW),
-                    summary.count(ProcessingResult.UPDATED),
-                    summary.count(ProcessingResult.DUPLICATE),
-                    summary.count(ProcessingResult.STALE),
-                    summary.count(ProcessingResult.CONFLICT),
-                    summary.count(ProcessingResult.NO_CHANGE),
-                    summary.durationMs()
-            );
+        "Inventory polling completed: "
+                + "pagesFetched={}, "
+                + "productsFetched={}, "
+                + "newlyAccepted={}, "
+                + "duplicateSubmissions={}, "
+                + "durationMs={}",
+
+        summary.pagesFetched(),
+        summary.productsFetched(),
+        summary.newlyAccepted(),
+        summary.duplicateSubmissions(),
+        summary.durationMs()
+);
 
         } catch (RuntimeException exception) {
 

@@ -1,6 +1,5 @@
 package com.cdms.core.ingestion.scheduler;
 
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -13,8 +12,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.cdms.core.change.domain.ProcessingResult;
-
 class InventoryPollingSchedulerTest {
 
     private final InventoryPollingService service =
@@ -25,11 +22,12 @@ class InventoryPollingSchedulerTest {
 
     private final PollingSummary summary =
             new PollingSummary(
-                    1,
-                    1,
-                    Map.of(ProcessingResult.NEW, 1L),
-                    10
-            );
+                        1,
+                        2L,
+                        1L,
+                        1L,
+                        10L
+                );
 
     @Test
     void shouldExecutePolling() {

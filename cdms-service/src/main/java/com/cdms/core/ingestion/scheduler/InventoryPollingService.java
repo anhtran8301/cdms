@@ -2,18 +2,13 @@ package com.cdms.core.ingestion.scheduler;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.util.EnumMap;
-import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.springframework.stereotype.Service;
 
-import com.cdms.contract.product.VersionedProductDto;
-import com.cdms.core.change.application.ProductProcessingService;
 import com.cdms.core.change.domain.IngestionSource;
-import com.cdms.core.change.domain.ProcessingResult;
 import com.cdms.core.change.domain.ProductEvent;
+import com.cdms.core.inbox.application.InboxSubmissionService;
 import com.cdms.core.ingestion.inventory.InventoryClient;
 import com.cdms.core.ingestion.inventory.InventoryClientException;
 import com.cdms.core.ingestion.inventory.InventoryClientProperties;
@@ -23,7 +18,7 @@ public class InventoryPollingService {
 
     private final InventoryClient inventoryClient;
 
-    private final ProductProcessingService processingService;
+    private final InboxSubmissionService submissionService;
 
     private final InventoryClientProperties inventoryProperties;
 
@@ -33,14 +28,14 @@ public class InventoryPollingService {
 
     public InventoryPollingService(
             InventoryClient inventoryClient,
-            ProductProcessingService processingService,
+            InboxSubmissionService submissionService,
             InventoryClientProperties inventoryProperties,
             InventoryPollingProperties pollingProperties,
             Clock clock
     ) {
 
         this.inventoryClient = inventoryClient;
-        this.processingService = processingService;
+        this.submissionService = submissionService;
         this.inventoryProperties = inventoryProperties;
         this.pollingProperties = pollingProperties;
         this.clock = clock;
@@ -50,33 +45,25 @@ public class InventoryPollingService {
 
         long startedAt = System.nanoTime();
 
-        int pageSize =
-                inventoryProperties.pageSize();
-
-        int maxPages =
-                pollingProperties.maxPages();
-
         int pagesFetched = 0;
 
-        long productsProcessed = 0;
+        long productsFetched = 0;
+        long newlyAccepted = 0;
+        long duplicateSubmissions = 0;
 
-        Map<ProcessingResult, Long> results =
-                new EnumMap<>(ProcessingResult.class);
+        int pageSize = inventoryProperties.pageSize();
 
         for (int pageIndex = 0;
-             pageIndex < maxPages;
+             pageIndex < pollingProperties.maxPages();
              pageIndex++) {
 
-            // Step 1: Fetch current page
-            List<VersionedProductDto> products =
-                    inventoryClient.fetchProducts(
-                            pageIndex,
-                            pageSize
-                    );
+            var products = inventoryClient.fetchProducts(
+                    pageIndex,
+                    pageSize
+            );
 
             pagesFetched++;
 
-            // Step 2: Validate page response
             if (products.size() > pageSize) {
 
                 throw new InventoryClientException(
@@ -85,49 +72,49 @@ public class InventoryPollingService {
                 );
             }
 
-            // Step 3: Process each product
-            for (VersionedProductDto product : products) {
+            for (var product : products) {
 
-                ProductEvent event =
-                        new ProductEvent(
-                                IngestionSource.SCHEDULER,
-                                product,
-                                Instant.now(clock)
-                        );
-
-                var outcome =
-                        processingService.process(event);
-
-                results.merge(
-                        outcome.result(),
-                        1L,
-                        Long::sum
+                var event = new ProductEvent(
+                        IngestionSource.SCHEDULER,
+                        product,
+                        Instant.now(clock)
                 );
 
-                productsProcessed++;
+                var submission =
+                        submissionService.submit(event);
+
+                productsFetched++;
+
+                if (submission.newlyAccepted()) {
+
+                    newlyAccepted++;
+
+                } else {
+
+                    duplicateSubmissions++;
+                }
             }
 
-            // Step 4: Stop when reaching the last page
+            // A short page indicates the end of pagination.
             if (products.size() < pageSize) {
 
                 return new PollingSummary(
                         pagesFetched,
-                        productsProcessed,
-                        results,
-                        elapsedMs(startedAt)
+                        productsFetched,
+                        newlyAccepted,
+                        duplicateSubmissions,
+                        elapsedMillis(startedAt)
                 );
             }
         }
 
-        throw new InventoryClientException(
-                "Polling exceeded maximum page limit: "
-                        + maxPages
-                        + ", processed products: "
-                        + productsProcessed
+        throw new IllegalStateException(
+                "Maximum inventory polling pages reached: "
+                        + pollingProperties.maxPages()
         );
     }
 
-    private long elapsedMs(long startedAt) {
+    private long elapsedMillis(long startedAt) {
 
         return TimeUnit.NANOSECONDS.toMillis(
                 System.nanoTime() - startedAt

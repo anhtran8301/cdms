@@ -1,4 +1,3 @@
-
 package com.cdms.core.ingestion;
 
 import java.io.ByteArrayOutputStream;
@@ -8,6 +7,8 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+
+import javax.sql.DataSource;
 
 import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
@@ -43,12 +44,17 @@ import com.cdms.core.change.domain.ProcessingResult;
 import com.cdms.core.change.hashing.ProductContentHasher;
 import com.cdms.core.change.persistence.ProductChangeRepository;
 import com.cdms.core.change.persistence.ProductSnapshotRepository;
+import com.cdms.core.inbox.application.InboxProcessingCoordinator;
+import com.cdms.core.inbox.domain.InboxStatus;
+import com.cdms.core.inbox.domain.InboxSubmissionResult;
+import com.cdms.core.inbox.persistence.InboxRepository;
 import com.cdms.core.ingestion.inventory.InventoryClient;
 import com.cdms.core.ingestion.scheduler.InventoryPollingService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 @SpringBootTest(properties = {
         "cdms.polling.enabled=false",
+        "cdms.inbox.worker.enabled=false",
         "cdms.inventory.page-size=100"
 })
 @AutoConfigureMockMvc
@@ -108,15 +114,30 @@ class IngestionIntegrationTest {
     @Autowired
     private ProductContentHasher contentHasher;
 
+    @Autowired
+    private InboxProcessingCoordinator coordinator;
+
+    @Autowired
+    private InboxRepository inboxRepository;
+
+    @Autowired
+    private DataSource dataSource;
+
     @MockitoBean
     private InventoryClient inventoryClient;
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
 
         // Safety guard:
         // Never truncate the local development database.
         assertTrue(postgres.isRunning());
+
+        try (var connection = dataSource.getConnection()) {
+            assertEquals(postgres.getJdbcUrl(),
+                    connection.getMetaData().getURL(),
+                    "Refusing to modify a non-test database");
+        }
 
         String databaseName = jdbcClient
                 .sql("SELECT current_database()")
@@ -130,6 +151,7 @@ class IngestionIntegrationTest {
 
         jdbcClient.sql("""
                 TRUNCATE TABLE
+                    product_event_inbox,
                     product_changes,
                     product_snapshots
                 RESTART IDENTITY
@@ -148,13 +170,13 @@ class IngestionIntegrationTest {
 
         var summary = pollingService.poll();
 
-        assertEquals(1L, summary.productsProcessed());
+        assertEquals(1L, summary.productsFetched());
 
-        assertEquals(
-                1L,
-                summary.count(ProcessingResult.NEW)
-        );
-
+        assertEquals(1L, summary.newlyAccepted());
+        assertEquals(0L, summary.duplicateSubmissions());
+        assertDatabaseCounts(0, 0);
+        assertEquals(1L, inboxRepository.count());
+        processNext(ProcessingResult.NEW);
         assertDatabaseCounts(1, 1);
 
         assertEquals(
@@ -229,12 +251,13 @@ class IngestionIntegrationTest {
 
         var summary = pollingService.poll();
 
-        assertEquals(
-                1L,
-                summary.count(ProcessingResult.NEW)
-        );
+        assertEquals(1L, summary.newlyAccepted());
+        assertEquals(0L, summary.duplicateSubmissions());
+        assertDatabaseCounts(0, 0);
+        processNext(ProcessingResult.NEW);
 
         sendWebhook(event, "DUPLICATE");
+        assertEquals(1L, inboxRepository.count());
 
         mockMvc.perform(
                         multipart(EXCEL_URL)
@@ -262,143 +285,68 @@ class IngestionIntegrationTest {
             throws Exception {
 
         var event = product(1, 1, "White");
-
         var excelFile = workbook(event);
-
         mockInventory(List.of(event));
 
         var start = new CountDownLatch(1);
-
-        var executor =
-                Executors.newFixedThreadPool(3);
+        var executor = Executors.newFixedThreadPool(3);
 
         try {
-
-            Callable<String> schedulerTask = () -> {
-
+            Callable<Boolean> schedulerTask = () -> {
                 start.await();
-
                 var summary = pollingService.poll();
-
-                return summary.count(
-                        ProcessingResult.NEW
-                ) == 1
-                        ? "NEW"
-                        : "DUPLICATE";
+                assertEquals(1L, summary.productsFetched());
+                assertEquals(1L, summary.totalSubmitted());
+                return summary.newlyAccepted() == 1;
             };
 
-            Callable<String> webhookTask = () -> {
-
+            Callable<InboxSubmissionResult> webhookTask = () -> {
                 start.await();
-
-                var response = mockMvc.perform(
-                                post(WEBHOOK_URL)
-                                        .contentType(
-                                                MediaType.APPLICATION_JSON
-                                        )
-                                        .content(
-                                                objectMapper
-                                                        .writeValueAsBytes(event)
-                                        )
-                        )
-                        .andExpect(status().isOk())
-                        .andReturn()
-                        .getResponse()
-                        .getContentAsString();
-
-                return objectMapper.readTree(response)
-                        .get("result")
-                        .asText();
+                return submitWebhook(event);
             };
 
-            Callable<String> excelTask = () -> {
-
+            Callable<Void> excelTask = () -> {
                 start.await();
-
-                var response = mockMvc.perform(
-                                multipart(EXCEL_URL)
-                                        .file(excelFile)
-                        )
+                mockMvc.perform(multipart(EXCEL_URL).file(excelFile))
                         .andExpect(status().isOk())
-                        .andExpect(
-                                jsonPath("$.processedRows")
-                                        .value(1)
-                        )
-                        .andExpect(
-                                jsonPath("$.failedRows")
-                                        .value(0)
-                        )
-                        .andReturn()
-                        .getResponse()
-                        .getContentAsString();
-
-                var results = objectMapper
-                        .readTree(response)
-                        .get("results");
-
-                if (results.has("NEW")) {
-                    return "NEW";
-                }
-
-                if (results.has("DUPLICATE")) {
-                    return "DUPLICATE";
-                }
-
-                throw new AssertionError(
-                        "Unexpected Excel outcome: " + results
-                );
+                        .andExpect(jsonPath("$.processedRows").value(1))
+                        .andExpect(jsonPath("$.failedRows").value(0))
+                        .andExpect(jsonPath("$.results.NEW").value(1));
+                return null;
             };
 
-            var schedulerFuture =
-                    executor.submit(schedulerTask);
-
-            var webhookFuture =
-                    executor.submit(webhookTask);
-
-            var excelFuture =
-                    executor.submit(excelTask);
-
+            var schedulerFuture = executor.submit(schedulerTask);
+            var webhookFuture = executor.submit(webhookTask);
+            var excelFuture = executor.submit(excelTask);
             start.countDown();
 
-            List<String> outcomes = List.of(
-                    schedulerFuture.get(
-                            30, TimeUnit.SECONDS
-                    ),
-                    webhookFuture.get(
-                            30, TimeUnit.SECONDS
-                    ),
-                    excelFuture.get(
-                            30, TimeUnit.SECONDS
-                    )
-            );
+            boolean schedulerAccepted = schedulerFuture.get(30, TimeUnit.SECONDS);
+            var webhook = webhookFuture.get(30, TimeUnit.SECONDS);
+            excelFuture.get(30, TimeUnit.SECONDS);
 
-            assertEquals(
-                    1L,
-                    outcomes.stream()
-                            .filter("NEW"::equals)
-                            .count()
-            );
+            // Exactly one of the two asynchronous adapters inserts the event.
+            assertEquals(1, (schedulerAccepted ? 1 : 0)
+                    + (webhook.newlyAccepted() ? 1 : 0));
+            assertEquals(1L, inboxRepository.count());
 
-            assertEquals(
-                    2L,
-                    outcomes.stream()
-                            .filter("DUPLICATE"::equals)
-                            .count()
-            );
+            var stored = inboxRepository.findById(webhook.inboxId()).orElseThrow();
+            assertEquals(InboxStatus.PENDING, stored.status());
+            assertEquals(schedulerAccepted ? IngestionSource.SCHEDULER
+                    : IngestionSource.WEBHOOK, stored.ingestionSource());
+
+            // Excel is still synchronous; background workers are disabled.
+            assertDatabaseCounts(1, 1);
+            var result = processNext(ProcessingResult.DUPLICATE);
+            assertEquals(webhook.inboxId(), result.inboxId());
+            assertTrue(coordinator.processNext().isEmpty());
 
             assertDatabaseCounts(1, 1);
-
             assertSnapshot(1, 1, "White");
-
+            assertEquals(IngestionSource.EXCEL,
+                    changeRepository.findByProductId(1).getFirst().ingestionSource());
         } finally {
-
             executor.shutdownNow();
-
-            assertTrue(
-                    executor.awaitTermination(
-                            10, TimeUnit.SECONDS
-                    )
-            );
+            assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
 
@@ -418,10 +366,9 @@ class IngestionIntegrationTest {
 
         var summary = pollingService.poll();
 
-        assertEquals(
-                1L,
-                summary.count(ProcessingResult.STALE)
-        );
+        assertEquals(1L, summary.newlyAccepted());
+        assertEquals(0L, summary.duplicateSubmissions());
+        processNext(ProcessingResult.STALE);
 
         mockMvc.perform(
                         multipart(EXCEL_URL)
@@ -501,6 +448,7 @@ class IngestionIntegrationTest {
                 .andExpect(status().isBadRequest());
 
         assertDatabaseCounts(0, 0);
+        assertEquals(0L, inboxRepository.count());
     }
 
     // IT09
@@ -516,6 +464,7 @@ class IngestionIntegrationTest {
         mockInventory(List.of(event));
 
         pollingService.poll();
+        processNext(ProcessingResult.NEW);
 
         assertEquals(
                 expectedHash,
@@ -726,6 +675,7 @@ class IngestionIntegrationTest {
         mockInventory(List.of(version1));
 
         pollingService.poll();
+        processNext(ProcessingResult.NEW);
 
         sendWebhook(version2, "UPDATED");
 
@@ -795,25 +745,58 @@ class IngestionIntegrationTest {
                 .fetchProducts(0, 100);
     }
 
+    private InboxSubmissionResult submitWebhook(
+            VersionedProductDto event
+    ) throws Exception {
+
+        String response = mockMvc.perform(
+                        post(WEBHOOK_URL)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(objectMapper.writeValueAsBytes(event))
+                )
+                .andExpect(status().isAccepted())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        return objectMapper.readValue(response, InboxSubmissionResult.class);
+    }
+
     private void sendWebhook(
             VersionedProductDto event,
             String expectedResult
     ) throws Exception {
 
-        mockMvc.perform(
-                        post(WEBHOOK_URL)
-                                .contentType(
-                                        MediaType.APPLICATION_JSON
-                                )
-                                .content(
-                                        objectMapper.writeValueAsBytes(event)
-                                )
-                )
-                .andExpect(status().isOk())
-                .andExpect(
-                        jsonPath("$.result")
-                                .value(expectedResult)
-                );
+        var submission = submitWebhook(event);
+
+        if ("DUPLICATE".equals(expectedResult)) {
+            // In these sequential scenarios the identical event was already
+            // processed by the Scheduler. No new business execution is needed.
+            assertEquals(false, submission.newlyAccepted());
+            var existing = inboxRepository.findById(submission.inboxId()).orElseThrow();
+            assertEquals(InboxStatus.COMPLETED, existing.status());
+            assertEquals(event.product().productId().intValue(), existing.productId());
+            assertEquals(event.sourceVersion().longValue(), existing.sourceVersion());
+            assertEquals(contentHasher.hash(event.product()), existing.contentHash());
+            assertTrue(coordinator.processNext().isEmpty());
+            return;
+        }
+
+        assertTrue(submission.newlyAccepted());
+        assertEquals(InboxStatus.PENDING, submission.status());
+        var result = processNext(ProcessingResult.valueOf(expectedResult));
+        assertEquals(submission.inboxId(), result.inboxId());
+    }
+
+    private com.cdms.core.inbox.domain.InboxProcessingResult processNext(
+            ProcessingResult expected
+    ) {
+        var result = coordinator.processNext().orElseThrow();
+        assertEquals(expected, result.outcome().result());
+        var stored = inboxRepository.findById(result.inboxId()).orElseThrow();
+        assertEquals(InboxStatus.COMPLETED, stored.status());
+        assertEquals(expected, stored.processingResult());
+        return result;
     }
 
     private void assertDatabaseCounts(
