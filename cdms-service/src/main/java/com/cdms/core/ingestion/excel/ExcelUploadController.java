@@ -22,16 +22,18 @@ public class ExcelUploadController {
     }
 
     @PostMapping(
-            consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
-            produces = MediaType.APPLICATION_JSON_VALUE
+            consumes = MediaType.MULTIPART_FORM_DATA_VALUE
     )
     public ResponseEntity<ExcelUploadSummary> upload(
-            @RequestParam("file") MultipartFile file
+
+            @RequestParam("file")
+            MultipartFile file
+
     ) {
 
-        ExcelUploadSummary summary =
-                ingestionService.ingest(file);
+        var summary = ingestionService.ingest(file);
 
-        return ResponseEntity.ok(summary);
+        return ResponseEntity.accepted()
+                .body(summary);
     }
 }

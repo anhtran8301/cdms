@@ -1,20 +1,18 @@
+
 package com.cdms.core.ingestion.excel;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.EnumMap;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
-import com.cdms.core.change.application.ProductProcessingService;
 import com.cdms.core.change.domain.IngestionSource;
-import com.cdms.core.change.domain.ProcessingResult;
 import com.cdms.core.change.domain.ProductEvent;
+import com.cdms.core.inbox.application.InboxSubmissionService;
 
 import jakarta.validation.ConstraintViolationException;
 
@@ -23,89 +21,106 @@ public class ExcelIngestionService {
 
     private final ExcelProductParser parser;
 
-    private final ProductProcessingService processingService;
+    private final InboxSubmissionService submissionService;
 
     private final Clock clock;
 
     public ExcelIngestionService(
             ExcelProductParser parser,
-            ProductProcessingService processingService,
+            InboxSubmissionService submissionService,
             Clock clock
     ) {
 
         this.parser = parser;
-        this.processingService = processingService;
+        this.submissionService = submissionService;
         this.clock = clock;
     }
 
-    public ExcelUploadSummary ingest(MultipartFile file) {
+    public ExcelUploadSummary ingest(
+            MultipartFile file
+    ) {
 
         long startedAt = System.nanoTime();
 
-        // Step 1: Parse and validate workbook
-        ExcelParseResult parsed = parser.parse(file);
+        // Parse and validate the workbook before any writes.
+        var parsed = parser.parse(file);
 
-        // Step 2: Preserve parser validation errors
         var errors = new ArrayList<>(parsed.errors());
 
-        Map<ProcessingResult, Long> results =
-                new EnumMap<>(ProcessingResult.class);
+        long submittedRows = 0;
+        long newlyAccepted = 0;
+        long duplicateSubmissions = 0;
 
-        long processedRows = 0;
-
-        // Step 3: Process valid rows independently
-        for (ExcelParsedRow row : parsed.validRows()) {
+        for (var row : parsed.validRows()) {
 
             try {
 
-                ProductEvent event = new ProductEvent(
+                var event = new ProductEvent(
                         IngestionSource.EXCEL,
                         row.product(),
                         Instant.now(clock)
                 );
 
-                var outcome =
-                        processingService.process(event);
+                var result = submissionService.submit(event);
 
-                results.merge(
-                        outcome.result(),
-                        1L,
-                        Long::sum
-                );
+                submittedRows++;
 
-                processedRows++;
+                if (result.newlyAccepted()) {
+
+                    newlyAccepted++;
+
+                } else {
+
+                    duplicateSubmissions++;
+                }
 
             } catch (ConstraintViolationException exception) {
 
-                errors.add(new ExcelRowError(
-                        row.rowNumber(),
-                        row.product().product().productId(),
-                        "INVALID_PRODUCT",
-                        "Product failed domain validation"
-                ));
+                errors.add(
+                        new ExcelRowError(
+                                row.rowNumber(),
+
+                                row.product()
+                                        .product()
+                                        .productId(),
+
+                                "INVALID_PRODUCT",
+
+                                "Product validation failed"
+                        )
+                );
             }
         }
 
-        // Step 4: Return errors in original row order
         errors.sort(
                 Comparator.comparingInt(
                         ExcelRowError::rowNumber
                 )
         );
 
-        // Step 5: Build processing summary
         return new ExcelUploadSummary(
-                file.getOriginalFilename(),
+
+                file.getOriginalFilename() == null
+                        ? "products.xlsx"
+                        : file.getOriginalFilename(),
+
                 parsed.totalRows(),
-                processedRows,
+
+                submittedRows,
+
                 errors.size(),
-                results,
+
+                newlyAccepted,
+
+                duplicateSubmissions,
+
                 errors,
-                elapsedMs(startedAt)
+
+                elapsedMillis(startedAt)
         );
     }
 
-    private long elapsedMs(long startedAt) {
+    private long elapsedMillis(long startedAt) {
 
         return TimeUnit.NANOSECONDS.toMillis(
                 System.nanoTime() - startedAt

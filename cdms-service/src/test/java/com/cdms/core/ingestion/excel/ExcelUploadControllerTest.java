@@ -1,10 +1,11 @@
+
 package com.cdms.core.ingestion.excel;
 
 import java.util.List;
-import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,14 +14,13 @@ import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.web
-        .servlet.MockMvc;
+import org.springframework.test.web.servlet.MockMvc;
 import static org.springframework.test.web.servlet.request
         .MockMvcRequestBuilders.multipart;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
-
-import com.cdms.core.change.domain.ProcessingResult;
+import static org.springframework.test.web.servlet.result
+        .MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result
+        .MockMvcResultMatchers.status;
 
 @WebMvcTest(ExcelUploadController.class)
 @Import(ExcelUploadExceptionHandler.class)
@@ -43,70 +43,83 @@ class ExcelUploadControllerTest {
                     new byte[]{1, 2, 3}
             );
 
+    // TC01
     @Test
     void shouldReturnSuccessfulUploadSummary()
             throws Exception {
 
         var summary = new ExcelUploadSummary(
                 "products.xlsx",
-                2,
-                2,
-                0,
-                Map.of(
-                        ProcessingResult.NEW, 1L,
-                        ProcessingResult.DUPLICATE, 1L
-                ),
+                2L,
+                2L,
+                0L,
+                1L,
+                1L,
                 List.of(),
-                20
+                10L
         );
 
         when(ingestionService.ingest(any()))
                 .thenReturn(summary);
 
         mockMvc.perform(multipart(URL).file(file))
-                .andExpect(status().isOk())
+                .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.filename")
                         .value("products.xlsx"))
                 .andExpect(jsonPath("$.totalRows").value(2))
-                .andExpect(jsonPath("$.processedRows").value(2))
+                .andExpect(jsonPath("$.submittedRows").value(2))
                 .andExpect(jsonPath("$.failedRows").value(0))
-                .andExpect(jsonPath("$.results.NEW").value(1))
-                .andExpect(jsonPath("$.results.DUPLICATE").value(1));
+                .andExpect(jsonPath("$.newlyAccepted").value(1))
+                .andExpect(jsonPath("$.duplicateSubmissions").value(1))
+                .andExpect(jsonPath("$.errors").isEmpty())
+                .andExpect(jsonPath("$.durationMs").value(10))
+                .andExpect(jsonPath("$.processedRows").doesNotExist())
+                .andExpect(jsonPath("$.results").doesNotExist());
+
+        verify(ingestionService).ingest(any());
     }
 
+    // TC02
     @Test
     void shouldReturnPartialFailureSummary()
             throws Exception {
 
         var summary = new ExcelUploadSummary(
                 "products.xlsx",
-                2,
-                1,
-                1,
-                Map.of(
-                        ProcessingResult.UPDATED, 1L
+                3L,
+                2L,
+                1L,
+                1L,
+                1L,
+                List.of(
+                        new ExcelRowError(
+                                3,
+                                -1,
+                                "INVALID_ROW",
+                                "Invalid product ID"
+                        )
                 ),
-                List.of(new ExcelRowError(
-                        3,
-                        null,
-                        "INVALID_ROW",
-                        "Invalid product"
-                )),
-                20
+                10L
         );
 
         when(ingestionService.ingest(any()))
                 .thenReturn(summary);
 
         mockMvc.perform(multipart(URL).file(file))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalRows").value(2))
-                .andExpect(jsonPath("$.processedRows").value(1))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.totalRows").value(3))
+                .andExpect(jsonPath("$.submittedRows").value(2))
                 .andExpect(jsonPath("$.failedRows").value(1))
-                .andExpect(jsonPath("$.errors[0].rowNumber")
-                        .value(3));
+                .andExpect(jsonPath("$.newlyAccepted").value(1))
+                .andExpect(jsonPath("$.duplicateSubmissions").value(1))
+                .andExpect(jsonPath("$.errors.length()").value(1))
+                .andExpect(jsonPath("$.errors[0].rowNumber").value(3))
+                .andExpect(jsonPath("$.errors[0].productId").value(-1))
+                .andExpect(jsonPath("$.errors[0].errorCode")
+                        .value("INVALID_ROW"));
     }
 
+    // TC03
     @Test
     void shouldRejectMissingFile()
             throws Exception {
@@ -117,6 +130,7 @@ class ExcelUploadControllerTest {
         verifyNoInteractions(ingestionService);
     }
 
+    // TC04
     @Test
     void shouldRejectInvalidWorkbook()
             throws Exception {
@@ -133,6 +147,7 @@ class ExcelUploadControllerTest {
                 .andExpect(jsonPath("$.status").value(400));
     }
 
+    // TC05
     @Test
     void shouldReturnServiceUnavailable()
             throws Exception {
@@ -149,6 +164,7 @@ class ExcelUploadControllerTest {
                 .andExpect(jsonPath("$.status").value(503));
     }
 
+    // TC06
     @Test
     void shouldReturnInternalServerError()
             throws Exception {
@@ -163,5 +179,76 @@ class ExcelUploadControllerTest {
         mockMvc.perform(multipart(URL).file(file))
                 .andExpect(status().isInternalServerError())
                 .andExpect(jsonPath("$.status").value(500));
+    }
+
+    // TC07 - New
+    @Test
+    void shouldAcceptUploadContainingOnlyDuplicates()
+            throws Exception {
+
+        var summary = new ExcelUploadSummary(
+                "products.xlsx",
+                2L,
+                2L,
+                0L,
+                0L,
+                2L,
+                List.of(),
+                10L
+        );
+
+        when(ingestionService.ingest(any()))
+                .thenReturn(summary);
+
+        mockMvc.perform(multipart(URL).file(file))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.totalRows").value(2))
+                .andExpect(jsonPath("$.submittedRows").value(2))
+                .andExpect(jsonPath("$.failedRows").value(0))
+                .andExpect(jsonPath("$.newlyAccepted").value(0))
+                .andExpect(jsonPath("$.duplicateSubmissions").value(2))
+                .andExpect(jsonPath("$.errors").isEmpty());
+    }
+
+    // TC08 - New
+    @Test
+    void shouldReturnSummaryWhenAllRowsAreInvalid()
+            throws Exception {
+
+        var summary = new ExcelUploadSummary(
+                "products.xlsx",
+                2L,
+                0L,
+                2L,
+                0L,
+                0L,
+                List.of(
+                        new ExcelRowError(
+                                2,
+                                -1,
+                                "INVALID_ROW",
+                                "Invalid product ID"
+                        ),
+                        new ExcelRowError(
+                                3,
+                                -2,
+                                "INVALID_ROW",
+                                "Invalid product ID"
+                        )
+                ),
+                10L
+        );
+
+        when(ingestionService.ingest(any()))
+                .thenReturn(summary);
+
+        mockMvc.perform(multipart(URL).file(file))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.totalRows").value(2))
+                .andExpect(jsonPath("$.submittedRows").value(0))
+                .andExpect(jsonPath("$.failedRows").value(2))
+                .andExpect(jsonPath("$.newlyAccepted").value(0))
+                .andExpect(jsonPath("$.duplicateSubmissions").value(0))
+                .andExpect(jsonPath("$.errors.length()").value(2));
     }
 }

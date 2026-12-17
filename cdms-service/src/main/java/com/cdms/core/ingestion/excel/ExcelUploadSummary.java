@@ -1,9 +1,7 @@
 package com.cdms.core.ingestion.excel;
 
 import java.util.List;
-import java.util.Map;
-
-import com.cdms.core.change.domain.ProcessingResult;
+import java.util.Objects;
 
 public record ExcelUploadSummary(
 
@@ -11,11 +9,13 @@ public record ExcelUploadSummary(
 
         long totalRows,
 
-        long processedRows,
+        long submittedRows,
 
         long failedRows,
 
-        Map<ProcessingResult, Long> results,
+        long newlyAccepted,
+
+        long duplicateSubmissions,
 
         List<ExcelRowError> errors,
 
@@ -25,56 +25,43 @@ public record ExcelUploadSummary(
 
     public ExcelUploadSummary {
 
-        results = Map.copyOf(results);
+        Objects.requireNonNull(filename);
+        Objects.requireNonNull(errors);
+
         errors = List.copyOf(errors);
 
         if (totalRows < 0
-                || processedRows < 0
+                || submittedRows < 0
                 || failedRows < 0
+                || newlyAccepted < 0
+                || duplicateSubmissions < 0
                 || durationMs < 0) {
 
             throw new IllegalArgumentException(
-                    "Summary counters must not be negative"
+                    "Excel upload counters must not be negative"
             );
         }
 
-        if (totalRows != processedRows + failedRows) {
+        if (submittedRows + failedRows != totalRows) {
 
             throw new IllegalArgumentException(
-                    "Total rows must equal processed and failed rows"
+                    "Submitted and failed rows must match total rows"
             );
         }
 
-        if (results.values().stream()
-                .anyMatch(count -> count < 0)) {
+        if (newlyAccepted + duplicateSubmissions
+                != submittedRows) {
 
             throw new IllegalArgumentException(
-                    "Result counters must not be negative"
-            );
-        }
-
-        long resultCount = results.values()
-                .stream()
-                .mapToLong(Long::longValue)
-                .sum();
-
-        if (resultCount != processedRows) {
-
-            throw new IllegalArgumentException(
-                    "Result counts must equal processed rows"
+                    "Submission counters must match submitted rows"
             );
         }
 
         if (errors.size() != failedRows) {
 
             throw new IllegalArgumentException(
-                    "Error count must equal failed rows"
+                    "Error count must match failed rows"
             );
         }
-    }
-
-    public long count(ProcessingResult result) {
-
-        return results.getOrDefault(result, 0L);
     }
 }

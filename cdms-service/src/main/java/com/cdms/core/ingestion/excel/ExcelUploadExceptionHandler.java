@@ -58,8 +58,9 @@ public class ExcelUploadExceptionHandler
         ProblemDetail problem =
                 ProblemDetail.forStatusAndDetail(
                         HttpStatus.SERVICE_UNAVAILABLE,
-                        "Excel processing is temporarily unavailable. "
-                                + "Some rows may already have been processed."
+                        "Excel submission temporarily unavailable. "
+                                + "Some rows may already have been accepted. "
+                                + "Reupload the same file to resume safely."
                 );
 
         problem.setTitle("Service unavailable");
