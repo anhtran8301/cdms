@@ -4,8 +4,9 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Configuration;
 
 @Configuration
-@EnableConfigurationProperties(
-        InboxWorkerProperties.class
-)
+@EnableConfigurationProperties({
+        InboxWorkerProperties.class,
+        InboxRetryProperties.class
+})
 public class InboxWorkerConfig {
 }

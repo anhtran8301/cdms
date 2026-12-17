@@ -11,9 +11,11 @@ import java.util.function.BooleanSupplier;
 
 import javax.sql.DataSource;
 
+import static org.junit.Assert.assertNull;
 import org.junit.jupiter.api.AfterEach;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -341,89 +343,65 @@ class InboxWorkerIntegrationTest {
         );
     }
 
-    // IT05
     @Test
-    void shouldRecoverAfterTemporaryProcessingFailure()
-            throws Exception {
+void shouldMovePermanentFailureToDead()
+        throws Exception {
 
-        workerManager.stop();
+    workerManager.stop();
 
-        jdbcClient.sql("""
-                ALTER TABLE product_changes
-                ADD CONSTRAINT test_worker_reject_history
-                CHECK (FALSE) NOT VALID
-                """).update();
+    jdbcClient.sql("""
+            ALTER TABLE product_changes
+            ADD CONSTRAINT test_worker_reject_history
+            CHECK (FALSE) NOT VALID
+            """).update();
 
-        long id = submissionService.submit(
-                event(1, 1, "White",
-                        IngestionSource.WEBHOOK)
-        ).inboxId();
+    long id = submissionService.submit(
+            event(
+                    1,
+                    1,
+                    "White",
+                    IngestionSource.WEBHOOK
+            )
+    ).inboxId();
 
-        // PostgreSQL sequence increments are not rolled
-        // back. Observe a history INSERT attempt through
-        // the history identity sequence.
-        long initialSequenceValue = historySequenceValue();
+    workerManager.start();
 
-        boolean initialSequenceCalled = historySequenceCalled();
+    awaitCondition(
+            () -> countByStatus("DEAD") == 1,
+            Duration.ofSeconds(15),
+            "Expected permanent failure to become DEAD"
+    );
 
-        workerManager.start();
+    workerManager.stop();
 
-        awaitCondition(
-                () -> historySequenceValue()
-                        > initialSequenceValue
+    var stored = inboxRepository
+            .findById(id)
+            .orElseThrow();
 
-                        || (!initialSequenceCalled
-                            && historySequenceCalled()),
+    assertEquals(InboxStatus.DEAD, stored.status());
+    assertEquals(1, stored.attemptCount());
 
-                Duration.ofSeconds(15),
-                "Worker did not attempt history insertion"
-        );
+    assertNotNull(stored.processedAt());
+    assertNotNull(stored.lastError());
+    assertNull(stored.processingResult());
 
-        workerManager.stop();
+    assertEquals(0L, snapshotRepository.count());
+    assertEquals(0L, changeRepository.count());
 
-        var pending = inboxRepository
-                .findById(id)
-                .orElseThrow();
+    removeFailureConstraint();
 
-        assertEquals(
-                InboxStatus.PENDING,
-                pending.status()
-        );
+    workerManager.start();
 
-        assertEquals(
-                0L,
-                snapshotRepository.count()
-        );
+    // DEAD events must not be claimed automatically.
+    Thread.sleep(200);
 
-        assertEquals(
-                0L,
-                changeRepository.count()
-        );
-
-        removeFailureConstraint();
-
-        workerManager.start();
-
-        awaitCompleted(1);
-
-        assertEquals(
-                InboxStatus.COMPLETED,
-
-                inboxRepository.findById(id)
-                        .orElseThrow()
-                        .status()
-        );
-
-        assertEquals(
-                1L,
-                snapshotRepository.count()
-        );
-
-        assertEquals(
-                1L,
-                changeRepository.count()
-        );
-    }
+    assertEquals(
+            InboxStatus.DEAD,
+            inboxRepository.findById(id)
+                    .orElseThrow()
+                    .status()
+    );
+}
 
     private ProductEvent event(
             int productId,

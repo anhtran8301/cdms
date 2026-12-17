@@ -17,14 +17,14 @@ import static org.mockito.Mockito.when;
 
 import com.cdms.core.change.domain.ProcessingOutcome;
 import com.cdms.core.change.domain.ProcessingResult;
-import com.cdms.core.inbox.application.InboxProcessingService;
+import com.cdms.core.inbox.application.InboxProcessingCoordinator;
 import com.cdms.core.inbox.config.InboxWorkerProperties;
 import com.cdms.core.inbox.domain.InboxProcessingResult;
 
 class InboxWorkerTest {
 
-    private final InboxProcessingService processingService =
-            mock(InboxProcessingService.class);
+    private final InboxProcessingCoordinator processingService =
+            mock(InboxProcessingCoordinator.class);
 
     private final InboxWorkerProperties properties =
             new InboxWorkerProperties(

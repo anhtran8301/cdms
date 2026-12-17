@@ -16,6 +16,7 @@ import com.cdms.core.inbox.domain.InboxEvent;
 import com.cdms.core.inbox.domain.InboxStatus;
 import com.cdms.core.inbox.domain.InboxSubmission;
 import com.cdms.core.inbox.domain.InboxSubmissionResult;
+import com.cdms.core.inbox.retry.RetryDecision;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -343,4 +344,66 @@ public class JdbcInboxRepository
             );
         }
     }
+
+    @Override
+        public boolean recordFailure(
+                long inboxId,
+                int expectedAttemptCount,
+                RetryDecision decision,
+                Instant failedAt,
+                String lastError
+        ) {
+
+        requireActiveTransaction();
+
+        Objects.requireNonNull(decision);
+        Objects.requireNonNull(failedAt);
+        Objects.requireNonNull(lastError);
+
+        if (decision.attemptCount()
+                != Math.addExact(expectedAttemptCount, 1)) {
+
+                throw new IllegalArgumentException(
+                        "Invalid attempt count transition"
+                );
+        }
+
+        var nextRetryAt = failedAt.plus(decision.delay());
+
+        int updated = jdbcClient.sql("""
+                UPDATE product_event_inbox
+                SET status = :status,
+                        attempt_count = :attemptCount,
+                        next_retry_at = :nextRetryAt,
+                        last_error = :lastError,
+                        processing_result = NULL,
+                        processed_at = CASE
+                        WHEN :status = 'DEAD'
+                        THEN CAST(:failedAt AS TIMESTAMPTZ)
+                        ELSE NULL
+                        END
+                WHERE id = :id
+                AND status IN ('PENDING', 'RETRY')
+                AND attempt_count = :expectedAttemptCount
+                """)
+                .param("id", inboxId)
+                .param("status", decision.status().name())
+                .param("attemptCount", decision.attemptCount())
+                .param(
+                        "nextRetryAt",
+                        nextRetryAt.atOffset(ZoneOffset.UTC)
+                )
+                .param(
+                        "failedAt",
+                        failedAt.atOffset(ZoneOffset.UTC)
+                )
+                .param("lastError", lastError)
+                .param(
+                        "expectedAttemptCount",
+                        expectedAttemptCount
+                )
+                .update();
+
+        return updated == 1;
+        }
 }

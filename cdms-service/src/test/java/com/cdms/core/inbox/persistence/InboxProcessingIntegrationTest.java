@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -39,10 +40,12 @@ import com.cdms.core.change.domain.ProcessingResult;
 import com.cdms.core.change.domain.ProductEvent;
 import com.cdms.core.change.persistence.ProductChangeRepository;
 import com.cdms.core.change.persistence.ProductSnapshotRepository;
+import com.cdms.core.inbox.application.InboxProcessingCoordinator;
 import com.cdms.core.inbox.application.InboxProcessingService;
 import com.cdms.core.inbox.application.InboxSubmissionService;
 import com.cdms.core.inbox.domain.InboxProcessingResult;
 import com.cdms.core.inbox.domain.InboxStatus;
+import com.cdms.core.inbox.retry.InboxFailureService;
 
 @SpringBootTest(properties = {
         "cdms.polling.enabled=false"
@@ -84,6 +87,12 @@ class InboxProcessingIntegrationTest {
 
     @Autowired
     private TransactionTemplate transactionTemplate;
+
+    @Autowired
+        private InboxProcessingCoordinator coordinator;
+
+        @Autowired
+        private InboxFailureService failureService;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -803,4 +812,283 @@ class InboxProcessingIntegrationTest {
             );
         }
     }
+
+    @Test
+void shouldScheduleRetryForTransientFailure() {
+
+    long id = submit(1, 1, "White");
+
+    var event = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    Instant before = Instant.now();
+
+    assertTrue(
+            failureService.recordFailure(
+                    event,
+                    new CannotAcquireLockException("Lock timeout")
+            )
+    );
+
+    var stored = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    assertEquals(InboxStatus.RETRY, stored.status());
+    assertEquals(1, stored.attemptCount());
+
+    assertNotNull(stored.lastError());
+    assertNull(stored.processedAt());
+    assertNull(stored.processingResult());
+
+    assertFalse(stored.nextRetryAt().isBefore(before));
+
+    assertCounts(1, 0, 0);
+}
+
+@Test
+void shouldBecomeDeadWhenRetryBudgetIsExhausted() {
+
+    long id = submit(1, 1, "White");
+
+    jdbcClient.sql("""
+            UPDATE product_event_inbox
+            SET status = 'RETRY',
+                attempt_count = 5
+            WHERE id = :id
+            """)
+            .param("id", id)
+            .update();
+
+    var event = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    assertTrue(
+            failureService.recordFailure(
+                    event,
+                    new CannotAcquireLockException("Lock timeout")
+            )
+    );
+
+    var stored = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    assertEquals(InboxStatus.DEAD, stored.status());
+    assertEquals(6, stored.attemptCount());
+    assertNotNull(stored.processedAt());
+
+    assertTrue(processingService.processNext().isEmpty());
+
+    assertCounts(1, 0, 0);
+}
+
+@Test
+void shouldMoveNonRetryableFailureDirectlyToDead() {
+
+    long id = submit(1, 1, "White");
+
+    var event = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    assertTrue(
+            failureService.recordFailure(
+                    event,
+                    new IllegalArgumentException("Invalid payload")
+            )
+    );
+
+    var stored = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    assertEquals(InboxStatus.DEAD, stored.status());
+    assertEquals(1, stored.attemptCount());
+
+    assertCounts(1, 0, 0);
+}
+
+@Test
+void shouldNotOverwriteCompletedEventWithRetry() {
+
+    long id = submit(1, 1, "White");
+
+    var previousState = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    process(id, ProcessingResult.NEW);
+
+    boolean updated = failureService.recordFailure(
+            previousState,
+            new CannotAcquireLockException("Old failure")
+    );
+
+    assertFalse(updated);
+
+    assertCompleted(id, ProcessingResult.NEW);
+
+    assertCounts(1, 1, 1);
+}
+
+@Test
+void shouldRejectDuplicateFailureForSameRetryGeneration() {
+
+    long id = submit(1, 1, "White");
+
+    var previousState = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    var exception =
+            new CannotAcquireLockException("Lock timeout");
+
+    assertTrue(
+            failureService.recordFailure(
+                    previousState,
+                    exception
+            )
+    );
+
+    assertFalse(
+            failureService.recordFailure(
+                    previousState,
+                    exception
+            )
+    );
+
+    var stored = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    assertEquals(InboxStatus.RETRY, stored.status());
+    assertEquals(1, stored.attemptCount());
+}
+
+@Test
+void shouldCompleteEventAfterRetryBecomesDue() {
+
+    long id = submit(1, 1, "White");
+
+    var event = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    assertTrue(
+            failureService.recordFailure(
+                    event,
+                    new CannotAcquireLockException("Lock timeout")
+            )
+    );
+
+    jdbcClient.sql("""
+            UPDATE product_event_inbox
+            SET next_retry_at = NOW() - INTERVAL '1 second'
+            WHERE id = :id
+            """)
+            .param("id", id)
+            .update();
+
+    process(id, ProcessingResult.NEW);
+
+    var stored = inboxRepository
+            .findById(id)
+            .orElseThrow();
+
+    assertEquals(InboxStatus.COMPLETED, stored.status());
+    assertEquals(1, stored.attemptCount());
+    assertNull(stored.lastError());
+
+    assertCounts(1, 1, 1);
+}
+
+@Test
+void shouldPersistRetryAfterRealProcessingRollback()
+        throws Exception {
+
+    long id = submit(1, 1, "White");
+
+    var locked = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+
+    var executor = Executors.newSingleThreadExecutor();
+
+    try {
+
+        var lockHolder = executor.submit(() -> {
+
+            transactionTemplate.executeWithoutResult(status -> {
+
+                jdbcClient.sql("""
+                        SELECT pg_advisory_xact_lock(1001, 1)
+                        """)
+                        .query((rs, rowNum) -> Boolean.TRUE)
+                        .single();
+
+                locked.countDown();
+
+                await(release);
+            });
+        });
+
+        assertTrue(
+                locked.await(10, TimeUnit.SECONDS)
+        );
+
+        assertThrows(
+                RuntimeException.class,
+                coordinator::processNext
+        );
+
+        var stored = inboxRepository
+                .findById(id)
+                .orElseThrow();
+
+        assertEquals(InboxStatus.RETRY, stored.status());
+        assertEquals(1, stored.attemptCount());
+
+        assertCounts(1, 0, 0);
+
+        release.countDown();
+
+        lockHolder.get(10, TimeUnit.SECONDS);
+
+        jdbcClient.sql("""
+                UPDATE product_event_inbox
+                SET next_retry_at = NOW() - INTERVAL '1 second'
+                WHERE id = :id
+                """)
+                .param("id", id)
+                .update();
+
+        var recovered = coordinator.processNext()
+                .orElseThrow();
+
+        assertEquals(id, recovered.inboxId());
+
+        assertEquals(
+                ProcessingResult.NEW,
+                recovered.outcome().result()
+        );
+
+        assertCompleted(id, ProcessingResult.NEW);
+
+        assertCounts(1, 1, 1);
+
+    } finally {
+
+        release.countDown();
+
+        executor.shutdownNow();
+
+        assertTrue(
+                executor.awaitTermination(
+                        15, TimeUnit.SECONDS
+                )
+        );
+    }
+}
 }

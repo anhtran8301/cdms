@@ -11,21 +11,20 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import com.cdms.core.change.domain.ProcessingResult;
-import com.cdms.core.inbox.application.InboxProcessingService;
+import com.cdms.core.inbox.application.InboxProcessingCoordinator;
 import com.cdms.core.inbox.config.InboxWorkerProperties;
-
 @Component
 public class InboxWorker {
 
     private static final Logger log =
             LoggerFactory.getLogger(InboxWorker.class);
 
-    private final InboxProcessingService processingService;
-
     private final InboxWorkerProperties properties;
 
+    private final InboxProcessingCoordinator processingService;
+
     public InboxWorker(
-            InboxProcessingService processingService,
+            InboxProcessingCoordinator processingService,
             InboxWorkerProperties properties
     ) {
 

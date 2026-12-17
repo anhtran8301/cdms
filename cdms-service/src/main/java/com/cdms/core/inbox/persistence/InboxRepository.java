@@ -7,6 +7,7 @@ import com.cdms.core.change.domain.ProcessingResult;
 import com.cdms.core.inbox.domain.InboxEvent;
 import com.cdms.core.inbox.domain.InboxSubmission;
 import com.cdms.core.inbox.domain.InboxSubmissionResult;
+import com.cdms.core.inbox.retry.RetryDecision;
 
 public interface InboxRepository {
 
@@ -33,4 +34,12 @@ public interface InboxRepository {
             ProcessingResult result,
             Instant processedAt
     );
+
+    boolean recordFailure(
+        long inboxId,
+        int expectedAttemptCount,
+        RetryDecision decision,
+        Instant failedAt,
+        String lastError
+);
 }

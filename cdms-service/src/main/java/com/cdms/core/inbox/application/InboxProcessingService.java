@@ -2,15 +2,19 @@ package com.cdms.core.inbox.application;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.cdms.core.change.application.ProductProcessingService;
+import com.cdms.core.inbox.domain.InboxEvent;
 import com.cdms.core.inbox.domain.InboxProcessingResult;
 import com.cdms.core.inbox.persistence.InboxRepository;
+
 
 @Service
 public class InboxProcessingService {
@@ -32,44 +36,46 @@ public class InboxProcessingService {
         this.clock = clock;
     }
 
-    @Transactional(
-            isolation = Isolation.READ_COMMITTED
-    )
-    public Optional<InboxProcessingResult> processNext() {
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+public Optional<InboxProcessingResult> processNext() {
 
-        // Step 1: Claim and lock one available event.
-        var claimed = inboxRepository.claimNext();
+    return processNext(event -> {});
+}
 
-        if (claimed.isEmpty()) {
+@Transactional(isolation = Isolation.READ_COMMITTED)
+public Optional<InboxProcessingResult> processNext(
+        Consumer<InboxEvent> onClaimed
+) {
 
-            return Optional.empty();
-        }
+    Objects.requireNonNull(onClaimed);
 
-        var event = claimed.get();
+    var claimed = inboxRepository.claimNext();
 
-        // Step 2: Mark PROCESSING inside this transaction.
-        inboxRepository.markProcessing(
-                event.id()
-        );
-
-        // Step 3: Reuse the existing business processor.
-        var outcome = processingService.process(
-                event.toProductEvent()
-        );
-
-        // Step 4: Persist completion atomically.
-        inboxRepository.markCompleted(
-                event.id(),
-                outcome.result(),
-                Instant.now(clock)
-        );
-
-        // Step 5: Return processing result.
-        return Optional.of(
-                new InboxProcessingResult(
-                        event.id(),
-                        outcome
-                )
-        );
+    if (claimed.isEmpty()) {
+        return Optional.empty();
     }
+
+    var event = claimed.get();
+
+    onClaimed.accept(event);
+
+    inboxRepository.markProcessing(event.id());
+
+    var outcome = processingService.process(
+            event.toProductEvent()
+    );
+
+    inboxRepository.markCompleted(
+            event.id(),
+            outcome.result(),
+            Instant.now(clock)
+    );
+
+    return Optional.of(
+            new InboxProcessingResult(
+                    event.id(),
+                    outcome
+            )
+    );
+}
 }
