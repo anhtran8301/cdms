@@ -23,7 +23,10 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 @Testcontainers
-@SpringBootTest
+@SpringBootTest(properties = {
+        "cdms.polling.enabled=false",
+        "cdms.inbox.worker.enabled=false"
+})
 class PostgresProductLockIntegrationTest {
 
     @Container

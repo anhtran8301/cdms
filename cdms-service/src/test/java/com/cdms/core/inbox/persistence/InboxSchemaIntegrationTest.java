@@ -15,7 +15,8 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 @SpringBootTest(properties = {
-        "cdms.polling.enabled=false"
+        "cdms.polling.enabled=false",
+        "cdms.inbox.worker.enabled=false"
 })
 @Testcontainers
 @Transactional

@@ -48,7 +48,8 @@ import com.cdms.core.inbox.domain.InboxStatus;
 import com.cdms.core.inbox.retry.InboxFailureService;
 
 @SpringBootTest(properties = {
-        "cdms.polling.enabled=false"
+        "cdms.polling.enabled=false",
+        "cdms.inbox.worker.enabled=false"
 })
 @Testcontainers
 class InboxProcessingIntegrationTest {

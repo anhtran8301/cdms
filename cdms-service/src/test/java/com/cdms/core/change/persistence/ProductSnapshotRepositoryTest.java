@@ -23,7 +23,10 @@ import com.cdms.core.change.domain.ProductSnapshot;
 import com.cdms.core.change.hashing.ProductContentHasher;
 
 @Testcontainers
-@SpringBootTest
+@SpringBootTest(properties = {
+        "cdms.polling.enabled=false",
+        "cdms.inbox.worker.enabled=false"
+})
 @Transactional
 class ProductSnapshotRepositoryTest {
 

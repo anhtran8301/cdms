@@ -40,7 +40,8 @@ import com.cdms.core.inbox.domain.InboxSubmissionResult;
 import jakarta.validation.ConstraintViolationException;
 
 @SpringBootTest(properties = {
-        "cdms.polling.enabled=false"
+        "cdms.polling.enabled=false",
+        "cdms.inbox.worker.enabled=false"
 })
 @Testcontainers
 class InboxSubmissionIntegrationTest {

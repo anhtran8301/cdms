@@ -41,7 +41,10 @@ import com.cdms.core.change.persistence.ProductSnapshotRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 @Testcontainers
-@SpringBootTest
+@SpringBootTest(properties = {
+        "cdms.polling.enabled=false",
+        "cdms.inbox.worker.enabled=false"
+})
 class ProductProcessingIntegrationTest {
 
     @Container
